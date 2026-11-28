@@ -249,6 +249,7 @@ const storedAppliedTp = await page.evaluate(() => {
 });
 check('待确认档位原样应用立即落盘', storedAppliedTp != null && Math.abs(storedAppliedTp - pendingApplyPrice) < 1e-6,
   JSON.stringify({ pendingApplyPrice, storedAppliedTp }));
+check('原样应用待确认档位提示已应用', (await hintText()).includes('已应用拖动档位'), await hintText());
 
 // 清除止盈止损时理由一起清除
 await openLevelOf(id, 'sl');

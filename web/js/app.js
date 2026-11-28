@@ -2394,6 +2394,7 @@
     var dg = pane.digits;
     var ops = [];
     var bad = null;
+    var hadPending = book.hasPendingLevel(levelCtx.id, 'sl') || book.hasPendingLevel(levelCtx.id, 'tp');
     ['lpSlPrice', 'lpSlLots', 'lpSlReason', 'lpTpPrice', 'lpTpLots', 'lpTpReason'].forEach(function (id) {
       clearNeed($(id));
     });
@@ -2483,6 +2484,7 @@
     // 仅修改理由/拖动后原样应用时 onUpdate 的防抖保存可能因签名未变而跳过;
     // 这里立即落盘一次, 保证刚确认的待确认档位不会只存在内存里。
     if (pane.tradesReady) writeTrades(pane);
+    if (hadPending) msgs.push('已应用拖动档位');
     hint(msgs.length ? msgs.join('；') : '没有修改');
     closeLevelPanel();
   }

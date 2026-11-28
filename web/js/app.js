@@ -305,6 +305,7 @@
     closeStylePanel();
     closeLevelPanel();
     closeReasonDialog();
+    clearEntryDraft();
     state.activeIndex = index;
     state.panes.forEach(function (p) {
       p.els.section.classList.toggle('active', p.index === index);
@@ -1778,13 +1779,14 @@
     if (!book) return '';
     var parts = [pane.index, pane.digits, book.activePosId || '-', book.oco ? 1 : 0];
     book.positions.forEach(function (p) {
+      // 不要把理由和数值拼成带分隔符的字符串: 理由是自由文本, 会撞签名
       parts.push([p.id, p.no, p.dir, p.lots, p.entryPrice, p.entryTime,
         p.sl, p.slLots, p.tp, p.tpLots,
-        p.entryReason || '', p.slReason || '', p.tpReason || ''].join(':'));
+        p.entryReason || '', p.slReason || '', p.tpReason || '']);
     });
     parts.push('|');
     book.orders.forEach(function (o) {
-      parts.push([o.id, o.type, o.price, o.lots, o.oco ? 1 : 0, o.entryReason || ''].join(':'));
+      parts.push([o.id, o.type, o.price, o.lots, o.oco ? 1 : 0, o.entryReason || '']);
     });
     parts.push('|' + book.trades.length + ':' +
       (book.trades.length ? book.trades[book.trades.length - 1].id : '') + ':' +

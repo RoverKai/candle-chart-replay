@@ -636,6 +636,26 @@ await page.click('#layoutSwitch button[data-layout="2"]');
 await page.waitForFunction(() => window.KR.state.panes.length === 2 && window.KR.state.panes[1].bars.length > 0,
   { timeout: 20000 });
 await page.waitForTimeout(500);
+const clickPane = async (idx) => {
+  const pt = await page.evaluate((i) => {
+    const r = window.KR.state.panes[i].els.wrap.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+  }, idx);
+  await page.mouse.click(pt.x, pt.y);
+  await page.waitForTimeout(300);
+};
+await clickPane(0);
+await page.fill('#entryReason', '窗格 1 未提交理由');
+await page.fill('#slInput', '1234.56');
+await page.fill('#slReasonInput', '窗格 1 未提交止损理由');
+await clickPane(1);
+const paneDraft = await page.evaluate(() => ({
+  entry: document.getElementById('entryReason').value,
+  sl: document.getElementById('slInput').value,
+  slReason: document.getElementById('slReasonInput').value
+}));
+check('切换窗格清空未提交的开仓表单',
+  !paneDraft.entry && !paneDraft.sl && !paneDraft.slReason, JSON.stringify(paneDraft));
 await page.evaluate(() => window.KR.api.setCursor(window.KR.state.panes[1].bars.length - 1));
 await page.waitForTimeout(400);
 await page.evaluate(() => {

@@ -29,16 +29,20 @@
   </div>
 
   <div class="layout-switch" id="layoutSwitch" title="窗格数量">
-    <button data-layout="1" class="active">1</button>
-    <button data-layout="2">2</button>
-    <button data-layout="3">3</button>
-    <button data-layout="4">4</button>
+    <button data-layout="1" class="active" title="单窗格">1</button>
+    <button data-layout="2" title="双窗格（上下 / 左右）">2</button>
+    <button data-layout="3" title="三窗格（6 种版式）">3</button>
+    <button data-layout="4" title="四窗格（7 种版式）">4</button>
   </div>
 
   <div class="split-switch" id="splitSwitch" title="双窗格方向" hidden>
     <button data-split="col" class="active" title="上下分屏">上下</button>
     <button data-split="row" title="左右分屏">左右</button>
   </div>
+
+  <button class="ghost pane-layout-btn" id="btnPaneLayout" type="button" hidden
+          title="选择窗格版式" aria-haspopup="dialog" aria-expanded="false"
+          aria-controls="paneLayoutPanel" aria-label="窗格版式">版式 <em>▾</em></button>
 
   <div class="replay-badge" id="replayBadge"
        title="正在回放：当前之后的 K 线已隐藏" hidden>回放中</div>
@@ -84,6 +88,15 @@
   <div class="pop-title">悬浮工具栏</div>
   <button class="menu-item" id="btnFloatSettingsMenu">选择显示的工具…</button>
   <button class="menu-item" id="btnFloatToggle">隐藏悬浮工具栏</button>
+</div>
+
+<!-- 窗格版式: 3/4 窗格时可选择不同排布 -->
+<div class="popover layout-pop" id="paneLayoutPanel" hidden role="dialog" aria-label="窗格版式">
+  <div class="layout-pop-head">
+    <span id="paneLayoutTitle">窗格版式</span>
+    <span class="layout-pop-hint">点选立即生效</span>
+  </div>
+  <div class="layout-options" id="paneLayoutOptions" role="group" aria-label="窗格版式选项"></div>
 </div>
 
 <!-- 画线样式面板 -->

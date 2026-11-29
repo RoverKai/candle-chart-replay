@@ -14,6 +14,49 @@
   var SPLITTER_SIZE = 8;        // 与 CSS --splitter-size 保持一致
   var MIN_PANE_SIZE = 120;
 
+  /* 窗格版式表
+     count: 窗格数量
+     cols/rows: 内容轨道数 (分隔线轨道由 split 自动插入)
+     cells: 每个窗格在内容坐标系里的 [列, 行, 列跨度?, 行跨度?], 从 0 开始
+     split: 'cols' = 左右分隔线, 'rows' = 上下分隔线, null = 等分无分隔线
+     新加版式只要在这里补一项, 渲染 / 缩略图 / 拖动分隔线都会自动适配 */
+  var LAYOUTS = {
+    1: [
+      { id: 'single', label: '单窗格', cols: 1, rows: 1, cells: [[0, 0]], split: null }
+    ],
+    2: [
+      { id: 'rows', label: '上下', cols: 1, rows: 2, cells: [[0, 0], [0, 1]], split: 'rows' },
+      { id: 'cols', label: '左右', cols: 2, rows: 1, cells: [[0, 0], [1, 0]], split: 'cols' }
+    ],
+    3: [
+      { id: 'left2-right1', label: '左二右一', cols: 2, rows: 2, split: 'cols',
+        cells: [[0, 0], [0, 1], [1, 0, 1, 2]] },
+      { id: 'left1-right2', label: '左一右二', cols: 2, rows: 2, split: 'cols',
+        cells: [[0, 0, 1, 2], [1, 0], [1, 1]] },
+      { id: 'top2-bottom1', label: '上二下一', cols: 2, rows: 2, split: 'rows',
+        cells: [[0, 0], [1, 0], [0, 1, 2, 1]] },
+      { id: 'top1-bottom2', label: '上一下二', cols: 2, rows: 2, split: 'rows',
+        cells: [[0, 0, 2, 1], [0, 1], [1, 1]] },
+      { id: 'rows', label: '三竖排', cols: 1, rows: 3, cells: [[0, 0], [0, 1], [0, 2]], split: null },
+      { id: 'cols', label: '三横排', cols: 3, rows: 1, cells: [[0, 0], [1, 0], [2, 0]], split: null }
+    ],
+    4: [
+      { id: 'grid', label: '2×2 四宫格', cols: 2, rows: 2, split: null,
+        cells: [[0, 0], [1, 0], [0, 1], [1, 1]] },
+      { id: 'left3-right1', label: '左三右一', cols: 2, rows: 3, split: 'cols',
+        cells: [[0, 0], [0, 1], [0, 2], [1, 0, 1, 3]] },
+      { id: 'left1-right3', label: '左一右三', cols: 2, rows: 3, split: 'cols',
+        cells: [[0, 0, 1, 3], [1, 0], [1, 1], [1, 2]] },
+      { id: 'top3-bottom1', label: '上三下一', cols: 3, rows: 2, split: 'rows',
+        cells: [[0, 0], [1, 0], [2, 0], [0, 1, 3, 1]] },
+      { id: 'top1-bottom3', label: '上一下三', cols: 3, rows: 2, split: 'rows',
+        cells: [[0, 0, 3, 1], [0, 1], [1, 1], [2, 1]] },
+      { id: 'rows', label: '四竖排', cols: 1, rows: 4, cells: [[0, 0], [0, 1], [0, 2], [0, 3]], split: null },
+      { id: 'cols', label: '四横排', cols: 4, rows: 1, cells: [[0, 0], [1, 0], [2, 0], [3, 0]], split: null }
+    ]
+  };
+  var LAYOUT_COUNT_LABEL = { 1: '单', 2: '双', 3: '三', 4: '四' };
+
   var MA_DEF = [
     { key: 'ma5', color: '#f6c85f', calc: function (b) { return Indicators.sma(b, 5); }, width: 1 },
     { key: 'ma10', color: '#e07a5f', calc: function (b) { return Indicators.sma(b, 10); }, width: 1 },
@@ -59,8 +102,9 @@
     panes: [],
     activeIndex: 0,
     layout: 1,
-    splitDir: 'col',      // 双窗格: col=上下, row=左右
-    splitRatio: 0.5,      // 第一窗格占比
+    variants: { 1: 'single', 2: 'rows', 3: 'left2-right1', 4: 'grid' },  // 每种窗格数量上次选的版式
+    splitDir: 'col',      // 双窗格: col=上下, row=左右 (与 variants[2] 同步, 兼容旧逻辑)
+    splitRatio: 0.5,      // 带分隔线的版式里第一块占比
     playing: false,
     timer: null,
     speed: 4,
@@ -868,28 +912,200 @@
 
   /* ============================================================ 布局 */
 
-  function applySplit() {
+  function layoutsFor(count) { return LAYOUTS[count] || LAYOUTS[1]; }
+
+  function layoutDef(count, id) {
+    var list = layoutsFor(count);
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === id) return list[i];
+    }
+    return list[0];
+  }
+
+  function currentPaneLayout() {
+    var def = layoutDef(state.layout, state.variants[state.layout]);
+    state.variants[state.layout] = def.id;
+    return def;
+  }
+
+  /** 内容坐标 -> 真实 grid 坐标 (split 轴在第一条内容轨道后插入分隔线轨道) */
+  function fullIndex(i, split, axis) {
+    return i + 1 + (split === axis && i > 0 ? 1 : 0);
+  }
+
+  function fullSpan(start, span, split, axis) {
+    return span + (split === axis && start === 0 && span > 1 ? 1 : 0);
+  }
+
+  function trackCss(def, axis) {
+    var n = axis === 'cols' ? def.cols : def.rows;
+    var parts = [];
+    for (var i = 0; i < n; i++) {
+      if (def.split === axis && i === 0) {
+        parts.push('minmax(0, calc((100% - ' + SPLITTER_SIZE + 'px) * var(--split-ratio)))');
+        parts.push(SPLITTER_SIZE + 'px');
+      } else {
+        parts.push('minmax(0, 1fr)');
+      }
+    }
+    return parts.join(' ');
+  }
+
+  /** 把当前版式写到 grid 和每个窗格上 (窗格位置用 inline grid-area, 版式表是唯一数据源) */
+  function applyPaneLayout(def) {
+    def = def || currentPaneLayout();
     var grid = $('chartGrid');
-    var rz = $('paneResizer');
-    var dual = state.layout === 2;
-    grid.dataset.split = state.splitDir;
+    grid.dataset.layout = String(state.layout);
+    grid.dataset.paneLayout = def.id;
+    grid.dataset.split = def.split === 'cols' ? 'row' : def.split === 'rows' ? 'col' : '';
+    grid.style.gridTemplateColumns = trackCss(def, 'cols');
+    grid.style.gridTemplateRows = trackCss(def, 'rows');
+    grid.style.gap = def.split === 'cols' ? '6px 0' : def.split === 'rows' ? '0 6px' : '6px';
     grid.style.setProperty('--split-ratio', state.splitRatio.toFixed(5));
+
+    state.panes.forEach(function (pane) {
+      var cell = def.cells[pane.index] || [0, 0];
+      var cs = fullSpan(cell[0], cell[2] || 1, def.split, 'cols');
+      var rs = fullSpan(cell[1], cell[3] || 1, def.split, 'rows');
+      pane.els.section.style.gridColumn = fullIndex(cell[0], def.split, 'cols') + ' / span ' + cs;
+      pane.els.section.style.gridRow = fullIndex(cell[1], def.split, 'rows') + ' / span ' + rs;
+    });
+
+    var rz = $('paneResizer');
+    rz.hidden = !def.split;
+    if (def.split) {
+      rz.style.gridColumn = def.split === 'cols' ? '2' : ('1 / span ' + def.cols);
+      rz.style.gridRow = def.split === 'rows' ? '2' : ('1 / span ' + def.rows);
+      rz.setAttribute('aria-orientation', def.split === 'cols' ? 'vertical' : 'horizontal');
+      rz.setAttribute('aria-label', def.split === 'cols' ? '左右窗格分隔线' : '上下窗格分隔线');
+      rz.setAttribute('aria-valuenow', String(Math.round(state.splitRatio * 100)));
+    } else {
+      rz.style.gridColumn = '';
+      rz.style.gridRow = '';
+    }
+  }
+
+  function buildPaneLayoutOptions() {
+    var host = $('paneLayoutOptions');
+    if (!host) return;
+    host.innerHTML = '';
+    host.dataset.count = String(state.layout);
+    layoutsFor(state.layout).forEach(function (def) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'layout-opt';
+      btn.dataset.paneLayout = def.id;
+      btn.title = def.label;
+      btn.setAttribute('aria-pressed', 'false');
+
+      var mini = document.createElement('span');
+      mini.className = 'lo-mini';
+      mini.setAttribute('aria-hidden', 'true');
+      mini.style.gridTemplateColumns = 'repeat(' + def.cols + ', minmax(0, 1fr))';
+      mini.style.gridTemplateRows = 'repeat(' + def.rows + ', minmax(0, 1fr))';
+      def.cells.forEach(function (cell) {
+        var box = document.createElement('i');
+        box.style.gridColumn = (cell[0] + 1) + ' / span ' + (cell[2] || 1);
+        box.style.gridRow = (cell[1] + 1) + ' / span ' + (cell[3] || 1);
+        mini.appendChild(box);
+      });
+
+      var name = document.createElement('span');
+      name.className = 'lo-name';
+      name.textContent = def.label;
+      btn.appendChild(mini);
+      btn.appendChild(name);
+      host.appendChild(btn);
+    });
+  }
+
+  function ensurePaneLayoutOptions() {
+    var host = $('paneLayoutOptions');
+    if (!host) return;
+    if (host.dataset.count !== String(state.layout)) buildPaneLayoutOptions();
+  }
+
+  function syncPaneLayoutOptions(def) {
+    var title = $('paneLayoutTitle');
+    if (title) title.textContent = (LAYOUT_COUNT_LABEL[state.layout] || '') + '窗格版式 · ' + def.label;
+    var host = $('paneLayoutOptions');
+    if (!host) return;
+    var btns = host.querySelectorAll('.layout-opt');
+    for (var i = 0; i < btns.length; i++) {
+      var on = btns[i].dataset.paneLayout === def.id;
+      btns[i].classList.toggle('active', on);
+      btns[i].setAttribute('aria-pressed', String(on));
+    }
+  }
+
+  function positionPaneLayoutPanel() {
+    var pop = $('paneLayoutPanel');
+    var btn = $('btnPaneLayout');
+    if (!pop || !btn || pop.hidden) return;
+    pop.style.left = '0px';
+    pop.style.top = '0px';
+    var r = btn.getBoundingClientRect();
+    var w = pop.offsetWidth, h = pop.offsetHeight;
+    var left = Math.max(8, Math.min(r.left, window.innerWidth - w - 8));
+    var top = Math.max(r.bottom + 6, 52);
+    if (top + h > window.innerHeight - 8) top = Math.max(8, r.top - h - 6);
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+  }
+
+  function syncPaneLayoutButton() {
+    var btn = $('btnPaneLayout');
+    var pop = $('paneLayoutPanel');
+    if (!btn || !pop) return;
+    var open = !pop.hidden;
+    btn.classList.toggle('on', open);
+    btn.setAttribute('aria-expanded', String(open));
+  }
+
+  function closePaneLayoutPanel() {
+    var pop = $('paneLayoutPanel');
+    if (!pop || pop.hidden) return;
+    pop.hidden = true;
+    syncPaneLayoutButton();
+  }
+
+  /** 应用当前窗格数量 + 版式 (表驱动, 也负责分隔线 / 版式按钮的显隐) */
+  function applySplit() {
+    var def = currentPaneLayout();
+    applyPaneLayout(def);
+    ensurePaneLayoutOptions();
+    syncPaneLayoutOptions(def);
+
+    var dual = state.layout === 2;
     $('splitSwitch').hidden = !dual;
-    rz.hidden = !dual;
     var btns = $('splitSwitch').querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) {
       btns[i].classList.toggle('active', btns[i].dataset.split === state.splitDir);
     }
-    rz.setAttribute('aria-orientation', state.splitDir === 'row' ? 'vertical' : 'horizontal');
-    rz.setAttribute('aria-label', state.splitDir === 'row' ? '左右窗格分隔线' : '上下窗格分隔线');
-    rz.setAttribute('aria-valuenow', String(Math.round(state.splitRatio * 100)));
+
+    var layoutBtn = $('btnPaneLayout');
+    if (layoutBtn) {
+      layoutBtn.hidden = state.layout < 3;
+      layoutBtn.title = '选择' + (LAYOUT_COUNT_LABEL[state.layout] || '') +
+        '窗格版式（当前：' + def.label + '）';
+      syncPaneLayoutButton();
+    }
+    if (!$('paneLayoutPanel').hidden) positionPaneLayoutPanel();
+  }
+
+  function setPaneLayout(id) {
+    var def = layoutDef(state.layout, id);
+    if (!def || def.id !== id) return;
+    state.variants[state.layout] = id;
+    if (state.layout === 2) state.splitDir = id === 'cols' ? 'row' : 'col';
+    applySplit();
+    requestAnimationFrame(resizePanes);
   }
 
   function setSplitDir(dir) {
+    if (state.layout !== 2) return;
     if (dir !== 'row' && dir !== 'col') return;
-    state.splitDir = dir;
-    applySplit();
-    requestAnimationFrame(resizePanes);
+    setPaneLayout(dir === 'row' ? 'cols' : 'rows');
   }
 
   function setSplitRatio(ratio) {
@@ -902,12 +1118,12 @@
     state.panes.forEach(function (p) { if (p.drawLayer) p.drawLayer.resize(); });
   }
 
-  /** 双窗格可用区域 (不含 padding 和中间分隔线) */
-  function gridContentSize(dir) {
+  /** 带分隔线版式的可用区域 (不含 padding 和分隔线轨道) */
+  function gridContentSize(split) {
     var grid = $('chartGrid');
     var cs = window.getComputedStyle(grid);
-    var total = dir === 'row' ? grid.clientWidth : grid.clientHeight;
-    total -= dir === 'row'
+    var total = split === 'cols' ? grid.clientWidth : grid.clientHeight;
+    total -= split === 'cols'
       ? parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight)
       : parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
     return Math.max(0, total - SPLITTER_SIZE);
@@ -931,28 +1147,28 @@
     }
 
     rz.addEventListener('pointerdown', function (e) {
-      if (state.layout !== 2 || !state.panes[0]) return;
-      var dir = state.splitDir;
+      var split = currentPaneLayout().split;
+      if (!split || !state.panes[0]) return;
       var rect = state.panes[0].els.section.getBoundingClientRect();
-      var total = gridContentSize(dir);
+      var total = gridContentSize(split);
       if (total < 2) return;
 
       drag = {
-        dir: dir,
-        start: dir === 'row' ? e.clientX : e.clientY,
-        size: dir === 'row' ? rect.width : rect.height,
+        split: split,
+        start: split === 'cols' ? e.clientX : e.clientY,
+        size: split === 'cols' ? rect.width : rect.height,
         total: total
       };
       rz.focus({ preventScroll: true });
       rz.setPointerCapture(e.pointerId);
       rz.classList.add('dragging');
-      document.body.classList.add('resizing', dir === 'row' ? 'resizing-row' : 'resizing-col');
+      document.body.classList.add('resizing', split === 'cols' ? 'resizing-row' : 'resizing-col');
       e.preventDefault();
     });
 
     rz.addEventListener('pointermove', function (e) {
       if (!drag) return;
-      var pos = drag.dir === 'row' ? e.clientX : e.clientY;
+      var pos = drag.split === 'cols' ? e.clientX : e.clientY;
       var size = clampSplitSize(drag.size + pos - drag.start, drag.total);
       setSplitRatio(size / drag.total);
     });
@@ -961,15 +1177,16 @@
     rz.addEventListener('pointercancel', finishDrag);
 
     rz.addEventListener('dblclick', function () {
+      if (!currentPaneLayout().split) return;
       setSplitRatio(0.5);
       requestAnimationFrame(resizePanes);
     });
 
     rz.addEventListener('keydown', function (e) {
-      if (state.layout !== 2) return;
-      var dir = state.splitDir;
+      var split = currentPaneLayout().split;
+      if (!split) return;
       var delta = 0;
-      if (dir === 'row') {
+      if (split === 'cols') {
         if (e.key === 'ArrowLeft') delta = -1;
         else if (e.key === 'ArrowRight') delta = 1;
       } else {
@@ -979,7 +1196,7 @@
       if (!delta) return;
 
       e.preventDefault();
-      var total = gridContentSize(dir);
+      var total = gridContentSize(split);
       if (total < 2) return;
       var step = Math.max(8, total * 0.02);
       var size = clampSplitSize(state.splitRatio * total + delta * step, total);
@@ -989,11 +1206,15 @@
   }
 
   function setLayout(n) {
+    n = parseInt(n, 10);
+    if (!(n >= 1 && n <= 4)) return;
     if (state.layout === n && state.panes.length === n) return;
     var keepT = cutoffTime();          // 先记住当前时间, 新窗格加载后再对齐
     state.layout = n;
-    $('chartGrid').dataset.layout = String(n);
-    applySplit();
+    if (!layoutDef(n, state.variants[n])) state.variants[n] = layoutsFor(n)[0].id;
+    if (n === 2) state.splitDir = state.variants[2] === 'cols' ? 'row' : 'col';
+    if (n < 3) closePaneLayoutPanel();
+
     var btns = $('layoutSwitch').querySelectorAll('button');
     for (var i = 0; i < btns.length; i++) {
       btns[i].classList.toggle('active', parseInt(btns[i].dataset.layout, 10) === n);
@@ -1008,6 +1229,8 @@
       state.panes.push(pane);
       added.push(pane);
     }
+
+    applySplit();
 
     var chain = Promise.resolve();
     added.forEach(function (pane) {
@@ -1119,6 +1342,7 @@
       buildPeriodBar();
       var pane = createPane(0);
       state.panes.push(pane);
+      applySplit();                    // 初始窗格也要按当前版式摆进 grid
       paneLoad(pane, period, { restore: true }).then(function () {
         restorePosition();
         updateStatus();
@@ -1269,6 +1493,7 @@
     pane.drawLayer.select(id);
     $('indicatorPanel').hidden = true;
     $('drawPanel').hidden = true;
+    closePaneLayoutPanel();
     $('stylePanel').hidden = false;
     renderStylePanel();
   }
@@ -1741,6 +1966,7 @@
     hideMenu();
     $('indicatorPanel').hidden = true;
     $('drawPanel').hidden = true;
+    closePaneLayoutPanel();
     ChartStyle.openDialog({
       getPanes: function () { return state.panes; },
       onApply: function (style, saved) {
@@ -2698,6 +2924,18 @@
     });
     initSplitResizer();
 
+    $('btnPaneLayout').addEventListener('click', function (e) {
+      e.stopPropagation();
+      togglePop('paneLayoutPanel');
+    });
+
+    $('paneLayoutOptions').addEventListener('click', function (e) {
+      var b = e.target.closest('.layout-opt');
+      if (!b) return;
+      e.stopPropagation();
+      setPaneLayout(b.dataset.paneLayout);
+    });
+
     $('btnPrev').addEventListener('click', function () { step(-1); });
     $('btnNext').addEventListener('click', function () { step(1); });
     $('btnPlay').addEventListener('click', togglePlay);
@@ -2730,6 +2968,7 @@
       if (!e.target.closest('.popover') && !e.target.closest('.ghost')) {
         $('indicatorPanel').hidden = true;
         $('drawPanel').hidden = true;
+        closePaneLayoutPanel();
         closeStylePanel();
         hideMenu();
       }
@@ -2889,10 +3128,21 @@
 
   function togglePop(id) {
     var el = $(id);
-    var other = id === 'indicatorPanel' ? $('drawPanel') : $('indicatorPanel');
-    other.hidden = true;
+    if (!el) return;
+    var willOpen = el.hidden;
+    ['indicatorPanel', 'drawPanel', 'paneLayoutPanel'].forEach(function (x) {
+      if (x !== id) $(x).hidden = true;
+    });
     closeStylePanel();
-    el.hidden = !el.hidden;
+    el.hidden = !willOpen;
+    if (id === 'paneLayoutPanel') {
+      if (!el.hidden) {
+        ensurePaneLayoutOptions();
+        syncPaneLayoutOptions(currentPaneLayout());
+        positionPaneLayoutPanel();
+      }
+    }
+    syncPaneLayoutButton();
   }
 
   function onKey(e) {
@@ -3041,12 +3291,16 @@
     applySplit();
     ChartStyle.applyAll(state.panes);   // 先把已保存主题的 CSS 变量铺上, 图表创建时再套用
     // 窗口变窄后周期条才溢出, 需要重新把活动周期滚进可视区
-    window.addEventListener('resize', function () { syncPeriodBar(activePane()); });
+    window.addEventListener('resize', function () {
+      syncPeriodBar(activePane());
+      if (!$('paneLayoutPanel').hidden) positionPaneLayoutPanel();
+    });
 
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
         closeReasonDialog();
         closeLevelPanel();
+        closePaneLayoutPanel();
         hideMenu();
       }
     });
@@ -3075,6 +3329,7 @@
         closeOne: quickCloseOne,
         closeAll: quickCloseAll,
         setLayout: setLayout,
+        setPaneLayout: setPaneLayout,
         openSettings: openChartSettings,
         placeOrder: function (type, price, reason) {
           if (reason != null) $('entryReason').value = reason;

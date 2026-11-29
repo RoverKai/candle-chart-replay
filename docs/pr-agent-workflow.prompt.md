@@ -59,7 +59,7 @@
   - 不把临时修改提交进仓库，不为了跑测试改无关测试文件。
 - 本次改动涉及哪些路径，就跑对应验证：
   - 核心回归：`verify`、`verify:trade`、`verify:order`
-  - 交互相关：`verify:sl`、`verify:layout`
+  - 交互相关：`verify:sl`、`verify:layout`、`verify:layouts`
   - 样式/画线：`verify:style`、`verify:chart-style`
   - 新功能必须有新增断言；修 bug 时尽量先加一条能复现旧问题的失败断言。
 - 记录结果：通过数量、失败项、控制台错误。截图和文档产物需要更新时一并检查，避免误改无关历史截图。
@@ -146,7 +146,7 @@
 
 ### D. 验证覆盖缺口
 
-- 补跑 PR-Agent 要求的测试（如 `verify:sl`、`verify:layout`），报告实际结果。
+- 补跑 PR-Agent 要求的测试（如 `verify:sl`、`verify:layout`、`verify:layouts`），报告实际结果。
 - 能自动化就加断言；不能自动化就补截图或明确说明人工验证方法。
 - 更新 PR 描述的验证清单，不要只写在临时聊天里。
 

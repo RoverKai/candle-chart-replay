@@ -104,7 +104,8 @@
     layout: 1,
     variants: { 1: 'single', 2: 'rows', 3: 'left2-right1', 4: 'grid' },  // 每种窗格数量上次选的版式
     splitDir: 'col',      // 双窗格: col=上下, row=左右 (与 variants[2] 同步, 兼容旧逻辑)
-    splitRatio: 0.5,      // 带分隔线的版式里第一块占比
+    splitRatio: 0.5,      // 当前版式的第一块占比
+    splitRatios: {},      // 每种版式自己的分隔比例, 避免列/行轴互相污染
     playing: false,
     timer: null,
     speed: 4,
@@ -928,6 +929,13 @@
     return def;
   }
 
+  function layoutRatioKey(def) { return state.layout + ':' + def.id; }
+
+  function ratioForLayout(def) {
+    var ratio = state.splitRatios[layoutRatioKey(def)];
+    return typeof ratio === 'number' ? ratio : 0.5;
+  }
+
   /** 内容坐标 -> 真实 grid 坐标 (split 轴在第一条内容轨道后插入分隔线轨道) */
   function fullIndex(i, split, axis) {
     return i + 1 + (split === axis && i > 0 ? 1 : 0);
@@ -954,6 +962,8 @@
   /** 把当前版式写到 grid 和每个窗格上 (窗格位置用 inline grid-area, 版式表是唯一数据源) */
   function applyPaneLayout(def) {
     def = def || currentPaneLayout();
+    var ratio = ratioForLayout(def);
+    state.splitRatio = ratio;
     var grid = $('chartGrid');
     grid.dataset.layout = String(state.layout);
     grid.dataset.paneLayout = def.id;
@@ -961,7 +971,7 @@
     grid.style.gridTemplateColumns = trackCss(def, 'cols');
     grid.style.gridTemplateRows = trackCss(def, 'rows');
     grid.style.gap = def.split === 'cols' ? '6px 0' : def.split === 'rows' ? '0 6px' : '6px';
-    grid.style.setProperty('--split-ratio', state.splitRatio.toFixed(5));
+    grid.style.setProperty('--split-ratio', ratio.toFixed(5));
 
     state.panes.forEach(function (pane) {
       var cell = def.cells[pane.index] || [0, 0];
@@ -978,7 +988,7 @@
       rz.style.gridRow = def.split === 'rows' ? '2' : ('1 / span ' + def.rows);
       rz.setAttribute('aria-orientation', def.split === 'cols' ? 'vertical' : 'horizontal');
       rz.setAttribute('aria-label', def.split === 'cols' ? '左右窗格分隔线' : '上下窗格分隔线');
-      rz.setAttribute('aria-valuenow', String(Math.round(state.splitRatio * 100)));
+      rz.setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
     } else {
       rz.style.gridColumn = '';
       rz.style.gridRow = '';
@@ -1110,6 +1120,8 @@
 
   function setSplitRatio(ratio) {
     state.splitRatio = Math.max(0, Math.min(1, ratio));
+    var def = currentPaneLayout();
+    state.splitRatios[layoutRatioKey(def)] = state.splitRatio;
     $('chartGrid').style.setProperty('--split-ratio', state.splitRatio.toFixed(5));
     $('paneResizer').setAttribute('aria-valuenow', String(Math.round(state.splitRatio * 100)));
   }

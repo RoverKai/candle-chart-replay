@@ -350,6 +350,39 @@ check('左三右一: 拖分隔线同时压缩左侧三窗格',
 await page.dblclick('#paneResizer');
 await page.waitForTimeout(400);
 
+// ---------------------------------------------------------------- 5b. 版式比例隔离 / 切换轴不复用极小比例
+await page.click('#layoutSwitch button[data-layout="3"]');
+await page.waitForFunction(() => window.KR.state.panes.length === 3 &&
+  window.KR.state.panes[2].bars.length > 0, { timeout: 25000 });
+await page.waitForTimeout(500);
+await page.evaluate(() => window.KR.api.setPaneLayout('left2-right1'));
+await page.waitForTimeout(400);
+let dz2 = await page.locator('#paneResizer').boundingBox();
+await page.mouse.move(dz2.x + dz2.width / 2, dz2.y + dz2.height / 2);
+await page.mouse.down();
+await page.mouse.move(80, dz2.y + dz2.height / 2, { steps: 10 });
+await page.mouse.up();
+await page.waitForTimeout(500);
+let narrow = await boxes();
+check('左二右一可拖到最小窗格宽度', narrow[0].w >= 115 && narrow[0].w <= 130,
+  `${Math.round(narrow[0].w)}px`);
+
+await page.evaluate(() => window.KR.api.setPaneLayout('top2-bottom1'));
+await page.waitForTimeout(500);
+let switched = await boxes();
+check('切到上下分隔版式不会继承列轴的极限比例',
+  switched[0].h > 100 && switched[1].h > 100 && near(switched[0].h, switched[2].h, 30),
+  switched.map(function (x) { return Math.round(x.h); }).join('/'));
+
+await page.evaluate(() => window.KR.api.setPaneLayout('left2-right1'));
+await page.waitForTimeout(500);
+let back = await boxes();
+check('切回原版式仍保留自己的分隔比例',
+  back[0].w >= 115 && back[0].w <= 130 && near(back[0].w, back[1].w, 2),
+  `${Math.round(back[0].w)}/${Math.round(back[2].w)}`);
+await page.dblclick('#paneResizer');
+await page.waitForTimeout(300);
+
 // ---------------------------------------------------------------- 6. 切数量后仍记住版式
 await page.click('#layoutSwitch button[data-layout="3"]');
 await page.waitForFunction(() => window.KR.state.panes.length === 3 &&

@@ -75,13 +75,15 @@
     if (!isFinite(firstTime) || !isFinite(lastTime)) return;
     for (var r = 0; r < records.length; r++) {
       var rec = records[r];
-      if (!isFinite(rec.entryTime) || !isFinite(rec.exitTime) ||
+      var recEntry = rec._statEntryTime != null ? rec._statEntryTime : rec.entryTime;
+      var recExit = rec._statExitTime != null ? rec._statExitTime : rec.exitTime;
+      if (!isFinite(recEntry) || !isFinite(recExit) ||
           !isFinite(rec.entryPrice) || !isFinite(rec.exitPrice)) continue;
       // 成交区间完全落在当前 K 线范围外时无法估算
-      if (rec.exitTime < firstTime || rec.entryTime > lastTime) continue;
+      if (recExit < firstTime || recEntry > lastTime) continue;
       if (!(rec.lots > 0) || !(rec.contract > 0)) continue;
-      var start = upperBound(bars, rec.entryTime);
-      var end = upperBound(bars, rec.exitTime);
+      var start = upperBound(bars, recEntry);
+      var end = upperBound(bars, recExit);
       var hi = -Infinity, lo = Infinity;
       for (var i = start; i < end; i++) {
         var bar = bars[i];
@@ -124,6 +126,16 @@
       var exitPrice = finiteNumber(t.exitPrice, NaN);
       var lots = finiteNumber(t.lots, 0);
       var contract = finiteNumber(t.contract, 0);
+      var basisPeriod = t.basisPeriod != null && isFinite(Number(t.basisPeriod))
+        ? Number(t.basisPeriod) : null;
+      if (basisPeriod == null && opts && opts.defaultBasisPeriod != null &&
+          isFinite(Number(opts.defaultBasisPeriod))) {
+        basisPeriod = Number(opts.defaultBasisPeriod);
+      }
+      var basePeriod = opts && opts.basePeriod != null && isFinite(Number(opts.basePeriod))
+        ? Number(opts.basePeriod) : null;
+      var statShift = (basePeriod != null && basisPeriod != null && basisPeriod > basePeriod)
+        ? (basisPeriod - basePeriod) * 60 : 0;
       var initialSlNum = finiteNumber(t.initialSl, NaN);
       var initialSl = isFinite(initialSlNum) && initialSlNum > 0 ? initialSlNum : null;
       var risk = finiteNumber(t.initialRisk, NaN);
@@ -148,6 +160,9 @@
         no: t.no != null ? t.no : null,
         entryReason: cleanReason(t.entryReason),
         tags: normalizeTags(t.tags),
+        basisPeriod: basisPeriod,
+        _statEntryTime: et + statShift,
+        _statExitTime: xt + statShift,
         initialSl: initialSl,
         initialRisk: initialRisk,
         rMultiple: rMultiple,
@@ -652,19 +667,31 @@
       var rec = list[i];
       if (!isFinite(rec.entryTime) || !isFinite(rec.exitTime) || !isFinite(rec.entryPrice) || !(rec.lots > 0)) continue;
       if (!(rec.contract > 0)) continue;
+      var recEntry = rec._statEntryTime != null ? rec._statEntryTime : rec.entryTime;
+      var recExit = rec._statExitTime != null ? rec._statExitTime : rec.exitTime;
       slices.push({
-        entryTime: rec.entryTime, exitTime: rec.exitTime, dir: rec.dir,
+        entryTime: recEntry, exitTime: recExit, dir: rec.dir,
         entryPrice: rec.entryPrice, lots: rec.lots, contract: rec.contract,
         pnl: rec.pnl, open: false
       });
     }
+    var mtmBasePeriod = opts && opts.basePeriod != null && isFinite(Number(opts.basePeriod))
+      ? Number(opts.basePeriod) : null;
+    var mtmDefaultBasis = opts && opts.defaultBasisPeriod != null && isFinite(Number(opts.defaultBasisPeriod))
+      ? Number(opts.defaultBasisPeriod) : null;
     for (i = 0; i < positions.length; i++) {
       var pos = positions[i];
       if (!pos || !pos.dir || !isFinite(Number(pos.entryTime)) || !isFinite(Number(pos.entryPrice))) continue;
       var pLots = Number(pos.lots), pContract = Number(pos.contract);
       if (!(pLots > 0) || !(pContract > 0)) continue;
+      var pEntry = Number(pos.entryTime);
+      var pBasis = pos.basisPeriod != null && isFinite(Number(pos.basisPeriod))
+        ? Number(pos.basisPeriod) : mtmDefaultBasis;
+      if (mtmBasePeriod != null && pBasis != null && pBasis > mtmBasePeriod) {
+        pEntry += (pBasis - mtmBasePeriod) * 60;
+      }
       slices.push({
-        entryTime: Number(pos.entryTime), exitTime: null,
+        entryTime: pEntry, exitTime: null,
         dir: Number(pos.dir) === -1 ? -1 : 1,
         entryPrice: Number(pos.entryPrice), lots: pLots, contract: pContract,
         pnl: 0, open: true

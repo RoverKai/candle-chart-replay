@@ -358,6 +358,18 @@ if (hit) {
 }
 
 
+// 显式模式下点击成交记录应回到成交时间附近, 而不是把 K 线下标当分辨率步数
+const tradeClick = await page.evaluate(() => {
+  const item = document.querySelector('#tradeList .trade-item');
+  if (!item) return { has: false };
+  item.click();
+  return { has: true };
+});
+await page.waitForTimeout(200);
+st = await page.evaluate(() => ({ active: window.KR.state.replayActive, cut: window.KR.state.replayCut }));
+check('显式模式点击成交记录: 正确跳到该成交时间附近',
+  tradeClick.has && st.active && st.cut === B + 120, JSON.stringify({ tradeClick, st }));
+
 /* ============================================================ 9. PR-Agent 复位回归: 挂单/日期跳转/粗分辨率/最新视图 */
 // 重开干净的一本账, 仍处于 15M + 1M 分辨率
 await page.evaluate(() => { try { window.KR.state.panes[0].book.restore(null); } catch (e) {} });
@@ -515,6 +527,32 @@ const latestOpen = await page.evaluate(async () => {
 check('最新视图开仓: entryTime 使用基础源最后 K 线时间且标记 basisPeriod',
   latestOpen.entryTime === latestOpen.expectTime && latestOpen.basisPeriod === 1 &&
   latestOpen.entryPrice === latestOpen.nativeLastClose, JSON.stringify(latestOpen));
+
+// 统计 K 线基准换算: 自动模式 15M 成交(basisPeriod=15)在 M1 基础源上计算时跳过入场桶内行情
+const basisShift = await page.evaluate(() => {
+  const B0 = 1000000;
+  const bars = [
+    { time: B0, open: 1, high: 200, low: 1, close: 1 },
+    { time: B0 + 840, open: 1, high: 200, low: 1, close: 1 },
+    { time: B0 + 900, open: 8, high: 10, low: 8, close: 9 },
+    { time: B0 + 960, open: 9, high: 12, low: 9, close: 10 },
+    { time: B0 + 1500, open: 9, high: 11, low: 7, close: 9 },
+    { time: B0 + 1860, open: 9, high: 10, low: 9, close: 9 }
+  ];
+  const autoTrade = {
+    no: 1, dir: 1, lots: 1, contract: 1,
+    entryTime: B0, exitTime: B0 + 1020, entryPrice: 9, exitPrice: 9, pnl: 0, basisPeriod: 15
+  };
+  const ex = window.TradeStats.enrichTrades([autoTrade], { bars, basePeriod: 1, defaultBasisPeriod: 15 });
+  const s = window.TradeStats.compute([autoTrade], {
+    bars, basePeriod: 1, defaultBasisPeriod: 15,
+    positions: [{ dir: 1, lots: 1, contract: 1, entryTime: B0 + 900, entryPrice: 8, basisPeriod: 1 }],
+    cursorTime: B0 + 1500
+  });
+  return { mfe: ex[0] && ex[0].mfe, mae: ex[0] && ex[0].mae, mtm: !!(s && s.mtm) };
+});
+check('统计按成交来源周期换算时间基准: 自动 15M 成交在 M1 源上跳过入场桶且混合浮动曲线可用',
+  basisShift.mfe === 3 && basisShift.mae === 2 && basisShift.mtm, JSON.stringify(basisShift));
 
 console.log('通过:');
 ok.forEach((x) => console.log('  ✓ ' + x));

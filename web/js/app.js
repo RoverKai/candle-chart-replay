@@ -594,8 +594,10 @@
     }
     var t = b.time;
     if (state.replayActive) {
-      t = lastRevealedBaseTime(state.replayCut) ||
-        window.ReplayEngine.activeStepTime(state.replayCut, state.playResolution);
+      var bt = lastRevealedBaseTime(state.replayCut);
+      // 仅当基础源最后已揭示时间落在当前可见 K 线桶内时使用它;
+      // W1/MN 不合成 partial 或原生高周期落后时回退到该 K 线自身时间, 避免时间与价格错位
+      if (bt && b.time <= bt && bt < b.time + pane.period * 60) t = bt;
     } else {
       var exBase = baseBarsNow();
       var exLast = (exBase && exBase.bars.length) ? exBase.bars[exBase.bars.length - 1].time : 0;
@@ -3484,27 +3486,19 @@
       '<td>' + fmtRatio(g.payoffRatio) + '</td></tr>';
   }
 
-  /** 统计用 K 线基准: 显式模式且全部持仓/成交都来自基础周期时用基础源,
-      其余(自动模式/混合来源)沿用当前窗格原生 K 线, 避免混用时间基准 */
+  /** 统计用 K 线基准: 已加载基础源时统一使用基础源 + 成交来源周期换算,
+      自动/显式/混合来源记录都能按同一时间基准计算; 无基础源时沿用当前窗格原生 K 线 */
   function statsContextForPane(pane) {
     var bar = visibleBar(pane);
     var base = baseBarsNow();
-    if (!isExplicitMode() || !base || !pane.book) {
-      return { bars: pane.bars, time: bar ? bar.time : null, base: false };
+    if (!base || !base.bars.length || !pane.book) {
+      return { bars: pane.bars, time: bar ? bar.time : null, base: false, basePeriod: null };
     }
-    var recs = pane.book.trades.concat(pane.book.positions);
-    var useBase = true;
-    for (var i = 0; i < recs.length; i++) {
-      var bp = recs[i].basisPeriod != null ? Number(recs[i].basisPeriod) : pane.period;
-      if (bp !== base.period) { useBase = false; break; }
-    }
-    if (useBase) {
-      var t = state.replayActive
-        ? lastRevealedBaseTime(state.replayCut)
-        : base.bars[base.bars.length - 1].time;
-      return { bars: base.bars, time: t || (bar ? bar.time : null), base: true };
-    }
-    return { bars: pane.bars, time: bar ? bar.time : null, base: false };
+    var t = 0;
+    if (state.replayActive && isExplicitMode()) t = lastRevealedBaseTime(state.replayCut);
+    else if (bar) t = lastRevealedBaseTime(bar.time + pane.period * 60);
+    if (!t) t = bar ? bar.time : base.bars[base.bars.length - 1].time;
+    return { bars: base.bars, time: t, base: true, basePeriod: base.period };
   }
 
   function statsDataKey(pane) {
@@ -3536,7 +3530,9 @@
     var s = pane.book.stats({
       capital: statsCapital,
       bars: sctx.bars,
-      cursorTime: sctx.time
+      cursorTime: sctx.time,
+      basePeriod: sctx.basePeriod || null,
+      defaultBasisPeriod: pane.period
     });
     var sim = window.TradeStats && TradeStats.simulate
       ? TradeStats.simulate(pane.book.trades, { iterations: 500 })
@@ -4792,8 +4788,29 @@
       if (!item || !p || !p.book) return;
       var t = p.book.trades.filter(function (x) { return x.id === item.dataset.id; })[0];
       if (!t) return;
+      if (p !== p0()) return;
+      stopPlay();
+      if (isExplicitMode()) {
+        var base = baseBarsNow();
+        var bp = t.basisPeriod != null ? Number(t.basisPeriod) : p.period;
+        var cut;
+        if (base && bp === base.period) {
+          cut = t.entryTime + base.period * 60;
+        } else {
+          var native = p.bars[p.book.idxOfTime(t.entryTime)];
+          cut = native ? native.time + p.period * 60
+            : t.entryTime + (base ? base.period * 60 : 60);
+        }
+        var bounds = explicitBounds();
+        if (bounds.maxCut) {
+          if (cut < bounds.minCut) cut = bounds.minCut;
+          if (cut > bounds.maxCut) cut = bounds.maxCut;
+          applyExplicitCut(cut, { reveal: false });
+        }
+        return;
+      }
       var idx = p.book.idxOfTime(t.entryTime);
-      if (idx >= 0 && p === p0()) { stopPlay(); setCursor(idx); }
+      if (idx >= 0) setCursor(idx);
     });
 
     // 回测统计弹窗
@@ -5006,7 +5023,11 @@
     var head = '开仓时间,方向,开仓价,手数,入场理由,平仓时间,平仓价,平仓原因,平仓理由,止损价,止损理由,止盈价,止盈理由,盈亏,标签,初始止损,初始风险,R倍数,MFE,MAE';
     var exportCtx = statsContextForPane(p);
     var enriched = window.TradeStats && TradeStats.enrichTrades
-      ? TradeStats.enrichTrades(p.book.trades, { bars: exportCtx.bars }) : [];
+      ? TradeStats.enrichTrades(p.book.trades, {
+        bars: exportCtx.bars,
+        basePeriod: exportCtx.basePeriod || null,
+        defaultBasisPeriod: p.period
+      }) : [];
     var lines = p.book.trades.map(function (t, i) {
       var e = enriched[i] || {};
       return [

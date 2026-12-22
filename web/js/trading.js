@@ -848,6 +848,8 @@
       positions: o.positions !== undefined ? o.positions : this.positions,
       bars: o.bars || null,
       cursorTime: o.cursorTime != null ? o.cursorTime : null,
+      basePeriod: o.basePeriod != null ? o.basePeriod : null,
+      defaultBasisPeriod: o.defaultBasisPeriod != null ? o.defaultBasisPeriod : null,
       rollingWindow: o.rollingWindow
     });
   };

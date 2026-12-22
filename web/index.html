@@ -168,6 +168,18 @@
           <span>入场理由 <em>必填</em></span>
           <textarea id="entryReason" rows="2" maxlength="500" placeholder="例：M5 回踩趋势线不破，结构仍多"></textarea>
         </label>
+        <div class="tp-tags" id="entryTagPicker">
+          <div class="tp-tags-head">
+            <span>策略标签 <em>可选</em></span>
+            <button type="button" class="tp-tag-add" id="btnTagAdd" title="添加自定义标签">＋ 新标签</button>
+          </div>
+          <div class="tag-list" id="entryTagList"></div>
+          <div class="tag-add-row" id="tagAddRow" hidden>
+            <input id="newTagInput" type="text" maxlength="20" placeholder="新标签名称，回车添加">
+            <button type="button" id="btnTagAddConfirm">添加</button>
+            <button type="button" id="btnTagAddCancel">取消</button>
+          </div>
+        </div>
         <div class="tp-buttons">
           <button class="trade-btn buy" id="btnBuy" title="市价开多，可多次点击加仓或对冲">买入<small>做多</small></button>
           <button class="trade-btn sell" id="btnSell" title="市价开空，可多次点击加仓或对冲">卖出<small>做空</small></button>
@@ -205,11 +217,9 @@
 </main>
 
 <footer class="replaybar">
-  <button class="ico" id="btnRewind" title="回到回放起点">⏮</button>
   <button class="ico" id="btnPrev" title="上一根 (←)">◀</button>
   <button class="ico play" id="btnPlay" title="播放 / 暂停 (空格)">▶</button>
   <button class="ico" id="btnNext" title="下一根 (→)">▶|</button>
-  <button class="ico" id="btnEnd" title="跳到最新一根">⏭</button>
 
   <input type="range" id="cursorSlider" min="0" max="100" value="100" step="1">
 
@@ -226,6 +236,20 @@
       <option value="4" selected>4×</option>
       <option value="8">8×</option>
       <option value="16">16×</option>
+    </select>
+  </label>
+
+  <label class="speed resolution" title="回放每步推进的 K 线粒度；细于图表周期时用低周期 K 线合成高周期 K 线">分辨率
+    <select id="playResolutionSelect" aria-label="播放分辨率">
+      <option value="auto">跟随图表</option>
+      <option value="1">M1</option>
+      <option value="3">M3</option>
+      <option value="5">M5</option>
+      <option value="15">M15</option>
+      <option value="30">M30</option>
+      <option value="60">H1</option>
+      <option value="240">H4</option>
+      <option value="1440">D1</option>
     </select>
   </label>
 
@@ -330,9 +354,31 @@
   </div>
 </div>
 
+<!-- 回测统计 -->
+<div class="cs-backdrop stats-backdrop" id="statsDialog" hidden>
+  <div class="cs-dialog stats-dialog" role="dialog" aria-modal="true" aria-labelledby="statsTitle" tabindex="-1">
+    <header class="cs-head stats-head">
+      <h2 id="statsTitle">回测统计</h2>
+      <span class="stats-scope" id="statsScope"></span>
+      <label class="stats-capital">起始资金
+        <input id="statsCapital" type="number" min="1" step="100" value="10000" aria-label="起始资金">
+      </label>
+      <button class="cs-x" id="statsClose" type="button" title="关闭" aria-label="关闭">×</button>
+    </header>
+    <nav class="stats-tabs" id="statsTabs" role="tablist" aria-label="统计分类" hidden>
+      <button type="button" role="tab" data-stab="overview" class="active">概览</button>
+      <button type="button" role="tab" data-stab="diagnosis">策略诊断</button>
+      <button type="button" role="tab" data-stab="risk">风险与稳健性</button>
+    </nav>
+    <div class="stats-body" id="statsBody"></div>
+  </div>
+</div>
+
 <script src="vendor/lightweight-charts.standalone.production.js"></script>
 <script src="js/indicators.js"></script>
 <script src="js/drawings.js"></script>
+<script src="js/replay.js"></script>
+<script src="js/stats.js"></script>
 <script src="js/trading.js"></script>
 <script src="js/chart-style.js"></script>
 <script src="js/app.js"></script>

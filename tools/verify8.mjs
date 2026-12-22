@@ -370,7 +370,7 @@ const activePeriodVisible = () => page.evaluate(() => {
 check('窄屏切换活动窗格后高亮周期自动可见', await activePeriodVisible());
 
 // 角标显隐会改变周期条宽度, 进入/退出回放后高亮周期仍应可见
-await page.click('#btnEnd');
+await page.evaluate(() => window.KR.api.setCursor(1e9));
 await page.waitForFunction(() => document.getElementById('replayBadge').hidden, { timeout: 5000 });
 await page.waitForTimeout(300);
 await page.click('#btnPrev');

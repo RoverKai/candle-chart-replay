@@ -1,0 +1,368 @@
+import { chromium } from 'playwright';
+
+/* 播放分辨率与高周期实时合成验证:
+   - 1M 16:01 切到 15M 保持精确时间点, 15M 当前 K 线由 M1 实时合成
+   - 15M 图表 + 1M 分辨率逐根推进/回退, 部分根更新 -> 收完 -> 下一根
+   - 3M 分辨率由 M1 合成; 比图表更粗的分辨率一次揭示多根
+   - 多窗格共享截止点, 周期切换/分辨率切换不丢数据
+   - 显式模式交易按 M1 顺序结算, 存档恢复
+
+   run: CHANNEL=chrome node tools/verify21.mjs */
+
+const BASE = process.env.BASE || 'http://127.0.0.1:8766/';
+const browser = await chromium.launch({ channel: process.env.CHANNEL || 'msedge' });
+const page = await browser.newPage({ viewport: { width: 1680, height: 950 } });
+const errors = [];
+page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+page.on('pageerror', (e) => errors.push('pageerror: ' + e.message));
+
+const ok = [], bad = [];
+const check = (name, cond, extra = '') => (cond ? ok : bad).push(`${name}${extra ? ' :: ' + extra : ''}`);
+const bootWait = () => page.waitForFunction(
+  () => window.KR && window.KR.state.panes[0] && window.KR.state.panes[0].bars.length > 0,
+  { timeout: 20000 }
+);
+const waitPeriod = (period, i = 0) => page.waitForFunction(
+  ({ period, i }) => window.KR.state.panes[i] && window.KR.state.panes[i].period === period &&
+    window.KR.state.panes[i].bars.length > 0,
+  { period, i }, { timeout: 20000 }
+);
+
+await page.goto(BASE, { waitUntil: 'networkidle' });
+await page.evaluate(() => { try { localStorage.clear(); } catch (e) {} });
+await page.reload({ waitUntil: 'networkidle' });
+await bootWait();
+await page.waitForTimeout(700);
+
+async function switchPeriod(period, paneIndex = 0) {
+  const cur = await page.evaluate((i) => window.KR.state.panes[i] ? window.KR.state.panes[i].period : null, paneIndex);
+  if (cur === period) { await page.waitForTimeout(120); return; }
+  await page.click(`#periodBar button[data-period="${period}"]`);
+  await waitPeriod(period, paneIndex);
+  await page.waitForTimeout(350);
+}
+
+/* ============================================================ 1. 选择器与用户场景 */
+const opts = await page.evaluate(() => ({
+  list: [...document.querySelectorAll('#playResolutionSelect option')].map((o) => o.value),
+  value: document.getElementById('playResolutionSelect').value,
+  res: window.KR.api.getResolution()
+}));
+check('播放分辨率选择器包含 auto/M1/M3/M5/M15/M30/H1/H4/D1',
+  JSON.stringify(opts.list) === JSON.stringify(['auto', '1', '3', '5', '15', '30', '60', '240', '1440']) &&
+  opts.value === 'auto' && opts.res === 'auto', JSON.stringify(opts));
+
+await switchPeriod(1);
+const data = await page.evaluate(async () => {
+  const p = window.KR.state.panes[0];
+  const url = '/api/bars?server=' + encodeURIComponent(window.KR.state.serverId) +
+    '&symbol=' + encodeURIComponent(window.KR.state.symbol) + '&period=15';
+  const m15 = (await (await fetch(url)).json()).bars;
+  const set = new Set(p.bars.map((b) => b.time));
+  let B = null;
+  for (let i = m15.length - 30; i >= 0; i--) {
+    const t = m15[i][0];
+    let ok = true;
+    for (const k of [0, 1, 2, 3, 4, 5, 14, 15]) if (!set.has(t + k * 60)) { ok = false; break; }
+    if (ok) { B = t; break; }
+  }
+  const bars = p.bars.filter((b) => b.time >= B && b.time <= B + 16 * 60);
+  return { B, bars: bars.map((b) => ({ time: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume })), native15: m15.find((b) => b[0] === B) };
+});
+const B = data.B;
+const fmtHM = (t) => new Date(t * 1000).toISOString().slice(11, 16);
+const m1 = new Map(data.bars.map((b) => [b.time, b]));
+const aggAt = (start, count) => {
+  const list = [];
+  for (let k = 0; k < count; k++) list.push(m1.get(start + k * 60));
+  return {
+    time: start,
+    open: list[0].open,
+    high: Math.max(...list.map((b) => b.high)),
+    low: Math.min(...list.map((b) => b.low)),
+    close: list[count - 1].close,
+    volume: list.reduce((s, b) => s + (b.volume || 0), 0)
+  };
+};
+const agg = (count) => aggAt(B, count);
+check('测试数据包含完整 M1/M15 对照段', !!B && data.bars.length >= 17, 'B=' + B);
+
+// 自动模式 1M 游标放在 B+1m -> 切 15M -> 选择 1M 分辨率
+await page.evaluate(({ B }) => {
+  const p = window.KR.state.panes[0];
+  const idx = p.bars.findIndex((b) => b.time === B + 60);
+  window.KR.api.setCursor(idx);
+}, { B });
+await page.waitForTimeout(150);
+await switchPeriod(15);
+await page.selectOption('#playResolutionSelect', '1');
+await page.waitForFunction(() => window.KR.api.getResolution() === 1, { timeout: 15000 });
+await page.waitForTimeout(350);
+let st = await page.evaluate(({ B }) => {
+  const vb = window.KR.api.viewBars();
+  return {
+    res: window.KR.api.getResolution(), cut: window.KR.state.replayCut, replay: window.KR.state.replayActive,
+    last: vb[vb.length - 1], barTime: document.getElementById('barTime').textContent,
+    period: window.KR.state.panes[0].period
+  };
+}, { B });
+let exp = agg(2);
+check('1M 到 B+1m 切 15M 并启用 1M 分辨率后, 15M 显示截至 B+1m 的合成 K 线',
+  st.period === 15 && st.res === 1 && st.replay === true && st.cut === B + 120 &&
+  st.last && st.last.time === B && st.last.open === exp.open && st.last.high === exp.high &&
+  st.last.low === exp.low && st.last.close === exp.close && st.last.volume === exp.volume,
+  JSON.stringify(st));
+check('状态栏显示精确游标时间 B+1m', st.barTime.endsWith(fmtHM(B + 60)), st.barTime);
+
+/* ============================================================ 2. 指标随 partial 尾 bar 更新 */
+await page.evaluate(() => {
+  const cb = document.getElementById('ind-ma5');
+  cb.checked = true;
+  cb.dispatchEvent(new Event('change', { bubbles: true }));
+});
+await page.waitForTimeout(120);
+const indCheck = await page.evaluate(() => {
+  const p = window.KR.state.panes[0];
+  const vb = window.KR.api.viewBars();
+  const i = vb.length - 1;
+  let sum = 0;
+  for (let k = i - 4; k <= i; k++) sum += vb[k].close;
+  const arr = p.ind && p.ind.ma5;
+  return { has: !!(arr && arr[i]), value: arr && arr[i] ? arr[i].value : null, expect: sum / 5, lastClose: vb[i].close };
+});
+check('指标按合成后的 viewBars 计算 (MA5 反映 partial 收盘)',
+  indCheck.has && Math.abs(indCheck.value - indCheck.expect) < 1e-9, JSON.stringify(indCheck));
+
+/* ============================================================ 3. 下一根按 1M 推进并更新同一根 15M */
+await page.click('#btnNext');
+await page.waitForTimeout(180);
+st = await page.evaluate(() => {
+  const vb = window.KR.api.viewBars();
+  return { last: vb[vb.length - 1], cut: window.KR.state.replayCut, barTime: document.getElementById('barTime').textContent, view: vb.length };
+});
+exp = agg(3);
+check('下一根推进到 B+2m: 同一根 15M 继续由 3 根 M1 合成',
+  st.cut === B + 180 && st.last.time === B && st.last.open === exp.open &&
+  st.last.high === exp.high && st.last.low === exp.low && st.last.close === exp.close &&
+  st.last.volume === exp.volume && st.barTime.endsWith(fmtHM(B + 120)), JSON.stringify(st));
+
+// 直接跳到 B+15m: 该 15M 完整收完, 使用原生 15M 数据
+st = await page.evaluate(({ B }) => {
+  window.KR.api.setReplayCut(B + 15 * 60);
+  const vb = window.KR.api.viewBars();
+  const p = window.KR.state.panes[0];
+  return { last: vb[vb.length - 1], native: p.bars.find((b) => b.time === B), view: vb.length };
+}, { B });
+check('推进到 B+14m 截止边界后, 15M 桶 B 收完并与原生 15M 一致',
+  st.last.time === B && st.last.open === st.native.open && st.last.high === st.native.high &&
+  st.last.low === st.native.low && st.last.close === st.native.close && st.last.volume === st.native.volume,
+  JSON.stringify(st));
+
+await page.click('#btnNext');
+await page.waitForTimeout(180);
+st = await page.evaluate(() => {
+  const vb = window.KR.api.viewBars();
+  return { last: vb[vb.length - 1], cut: window.KR.state.replayCut, barTime: document.getElementById('barTime').textContent };
+});
+exp = aggAt(B + 15 * 60, 1);
+check('再点下一根开始新的 15M 桶 B+15m (只含 1 根 M1)',
+  st.cut === B + 16 * 60 && st.last.time === B + 15 * 60 &&
+  st.last.open === exp.open && st.last.close === exp.close && st.last.volume === exp.volume &&
+  st.barTime.endsWith(fmtHM(B + 15 * 60)), JSON.stringify(st));
+
+/* ============================================================ 3. 周期切换保持精确截止点 */
+const cutBefore = await page.evaluate(() => window.KR.state.replayCut);
+await switchPeriod(1);
+st = await page.evaluate(() => {
+  const p = window.KR.state.panes[0];
+  const vb = window.KR.api.viewBars();
+  return { cut: window.KR.state.replayCut, last: vb[vb.length - 1], cursor: p.cursor };
+});
+check('显式模式下 15M -> M1 保持截止点与当前 M1 时间 B+15m',
+  st.cut === cutBefore && st.last.time === B + 15 * 60, JSON.stringify(st));
+await switchPeriod(15);
+st = await page.evaluate(({ B }) => {
+  const vb = window.KR.api.viewBars();
+  const last = vb[vb.length - 1];
+  return { cut: window.KR.state.replayCut, last, exp: null };
+}, { B });
+exp = aggAt(B + 15 * 60, 1);
+check('切回 15M 仍显示同一 partial 桶 B+15m',
+  st.cut === cutBefore && st.last.time === B + 15 * 60 && st.last.close === exp.close &&
+  st.last.open === exp.open, JSON.stringify(st));
+
+/* ============================================================ 4. 3M 分辨率 */
+await page.selectOption('#playResolutionSelect', '3');
+await page.waitForFunction(() => window.KR.api.getResolution() === 3, { timeout: 15000 });
+await page.waitForTimeout(200);
+st = await page.evaluate(({ B }) => {
+  window.KR.api.setReplayCut(B + 180);
+  const vb = window.KR.api.viewBars();
+  return { last: vb[vb.length - 1], barTime: document.getElementById('barTime').textContent, cut: window.KR.state.replayCut };
+}, { B });
+exp = agg(3);
+check('3M 分辨率: 截止 B+3m 时 15M partial 合成前 3 根 M1',
+  st.last.time === B && st.last.open === exp.open && st.last.high === exp.high &&
+  st.last.low === exp.low && st.last.close === exp.close && st.last.volume === exp.volume,
+  JSON.stringify(st));
+await page.click('#btnNext');
+await page.waitForTimeout(180);
+st = await page.evaluate(() => {
+  const vb = window.KR.api.viewBars();
+  return { last: vb[vb.length - 1], cut: window.KR.state.replayCut };
+});
+exp = agg(6);
+check('3M 分辨率下一根推进 3 分钟并更新 15M partial (前 6 根 M1)',
+  st.cut === B + 360 && st.last.time === B && st.last.close === exp.close &&
+  st.last.high === exp.high && st.last.low === exp.low && st.last.volume === exp.volume,
+  JSON.stringify(st));
+
+/* ============================================================ 5. 更粗分辨率 + 1M 图表 */
+await switchPeriod(1);
+await page.selectOption('#playResolutionSelect', '15');
+await page.waitForFunction(() => window.KR.api.getResolution() === 15, { timeout: 15000 });
+await page.waitForTimeout(200);
+await page.evaluate(({ B }) => { window.KR.api.setReplayCut(B + 15 * 60); }, { B });
+await page.waitForTimeout(100);
+st = await page.evaluate(({ B }) => {
+  const vb = window.KR.api.viewBars();
+  const last = vb[vb.length - 1];
+  return { last, cut: window.KR.state.replayCut };
+}, { B });
+check('1M 图表 + 15M 分辨率: 一步揭示 B..B+14m 共 15 根 M1',
+  st.cut === B + 15 * 60 && st.last.time === B + 14 * 60 && st.last.close === m1.get(B + 14 * 60).close,
+  JSON.stringify(st.last));
+
+/* ============================================================ 6. 分辨率持久化与最新视图 */
+await page.selectOption('#playResolutionSelect', '1');
+await page.waitForFunction(() => window.KR.api.getResolution() === 1, { timeout: 15000 });
+await page.waitForTimeout(200);
+await switchPeriod(15);
+const savedRes = await page.evaluate(() => localStorage.getItem('kline-replay:play-resolution'));
+check('分辨率选择写入 localStorage', savedRes === '1', savedRes);
+await page.evaluate(({ B }) => { window.KR.api.setReplayCut(B + 120); }, { B });
+await page.waitForTimeout(150);
+const cutSaved = await page.evaluate(() => window.KR.state.replayCut);
+await page.click('#btnShowAll');
+await page.waitForTimeout(250);
+st = await page.evaluate(() => ({
+  active: window.KR.state.replayActive,
+  view: window.KR.api.viewBars().length,
+  total: window.KR.state.panes[0].bars.length
+}));
+check('显示全部回到最新完整视图', st.active === false && st.view === st.total, JSON.stringify(st));
+await page.click('#btnPrev');
+await page.waitForTimeout(250);
+st = await page.evaluate(() => ({ active: window.KR.state.replayActive, cut: window.KR.state.replayCut }));
+check('最新视图点上一根进入显式回放', st.active === true && st.cut > 0, JSON.stringify(st));
+await page.evaluate(({ cut }) => window.KR.api.setReplayCut(cut), { cut: cutSaved });
+await page.waitForTimeout(200);
+await page.waitForTimeout(600); // 等位置存档
+await page.reload({ waitUntil: 'networkidle' });
+await bootWait();
+await page.waitForTimeout(700);
+st = await page.evaluate(() => {
+  const vb = window.KR.api.viewBars();
+  return {
+    res: window.KR.api.getResolution(), replay: window.KR.state.replayActive,
+    cut: window.KR.state.replayCut, period: window.KR.state.panes[0].period,
+    last: vb[vb.length - 1]
+  };
+});
+exp = agg(2);
+check('刷新后恢复分辨率、15M 周期和精确 partial 位置',
+  st.res === 1 && st.replay === true && st.cut === cutSaved && st.period === 15 &&
+  st.last && st.last.time === B && st.last.close === exp.close, JSON.stringify(st));
+
+/* ============================================================ 7. 多窗格共享截止点 */
+await page.evaluate(() => window.KR.api.setLayout(2));
+await page.waitForFunction(() => window.KR.state.panes.length === 2 && window.KR.state.panes.every((p) => p.bars.length > 0), { timeout: 20000 });
+await page.waitForTimeout(500);
+async function activatePane(idx) {
+  await page.evaluate((idx) => {
+    const host = document.querySelectorAll('.pane')[idx].querySelector('.chart-host');
+    host.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 300, clientY: 300 }));
+  }, idx);
+  await page.waitForFunction((idx) => window.KR.state.activeIndex === idx, idx, { timeout: 5000 });
+  await page.waitForTimeout(120);
+}
+await activatePane(0);
+await switchPeriod(1, 0);
+await activatePane(1);
+await switchPeriod(15, 1);
+st = await page.evaluate(({ B }) => {
+  const panes = window.KR.state.panes;
+  const vb1 = panes[1].viewBars || panes[1].bars;
+  const vb0 = panes[0].viewBars || panes[0].bars;
+  const l1 = vb1[vb1.length - 1];
+  const l0 = vb0[vb0.length - 1];
+  return {
+    periods: panes.map((p) => p.period), cut: window.KR.state.replayCut,
+    last0: l0, last1: l1, active: window.KR.state.activeIndex
+  };
+}, { B });
+check('双窗格共享截止点: 15M 窗格当前 bar 属于 B 的 15M 桶且 M1 窗格同步到截止点',
+  st.periods.includes(15) && st.periods.includes(1) && st.cut === cutSaved &&
+  st.last1.time === B && st.last1.close === exp.close && st.last0.time === B + 60,
+  JSON.stringify(st));
+await page.click('#btnNext');
+await page.waitForTimeout(250);
+st = await page.evaluate(({ B }) => {
+  const panes = window.KR.state.panes;
+  const p1 = panes.find((p) => p.period === 15);
+  const p0 = panes.find((p) => p.period === 1);
+  const vb1 = p1.viewBars || p1.bars;
+  const vb0 = p0.viewBars || p0.bars;
+  return { cut: window.KR.state.replayCut, last1: vb1[vb1.length - 1], last0: vb0[vb0.length - 1] };
+}, { B });
+exp = agg(3);
+check('多窗格同步推进 1M: 15M partial 与 M1 尾根同时更新',
+  st.cut === B + 180 && st.last1.time === B && st.last1.close === exp.close &&
+  st.last0.time === B + 120, JSON.stringify(st));
+await page.evaluate(() => window.KR.api.setLayout(1));
+await page.waitForTimeout(500);
+await switchPeriod(15);
+
+/* ============================================================ 8. 交易按 M1 顺序结算 */
+await page.evaluate(({ B }) => { window.KR.api.setReplayCut(B + 120); }, { B });
+await page.waitForTimeout(200);
+await page.evaluate(() => window.KR.api.cancelAllOrders && window.KR.api.cancelAllOrders());
+let tr = await page.evaluate(() => {
+  window.KR.api.open(1, 'verify21 入场');
+  const p = window.KR.state.panes[0];
+  const pos = p.book.activePosition();
+  if (!pos) return { err: 'open failed' };
+  window.KR.api.setLevel(pos.id, 'sl', pos.entryPrice - 0.5, pos.lots, 'verify21 止损');
+  return { pos: { id: pos.id, entryTime: pos.entryTime, entryPrice: pos.entryPrice } };
+});
+exp = agg(2);
+check('显式模式开仓时间/价格取当前已揭示的 M1 尾根',
+  tr.pos && tr.pos.entryTime === B + 60 && tr.pos.entryPrice === exp.close,
+  JSON.stringify(tr));
+await page.click('#btnNext');
+await page.waitForTimeout(250);
+tr = await page.evaluate(() => {
+  const b = window.KR.book;
+  return { positions: b.positions.length, trades: b.trades.map((t) => ({ entryTime: t.entryTime, exitTime: t.exitTime, entryPrice: t.entryPrice, exitPrice: t.exitPrice, reason: t.reason })) };
+});
+const nextM1 = m1.get(B + 120);
+const slPrice = exp.close - 0.5;
+const hit = nextM1 && nextM1.low <= slPrice;
+if (hit) {
+  check('止损用新揭示的单根 M1 低点触发, 平仓时间为 M1 时间且价格等于止损价',
+    tr.positions === 0 && tr.trades.length === 1 && tr.trades[0].exitTime === B + 120 &&
+    tr.trades[0].exitPrice === slPrice && tr.trades[0].reason === '止损', JSON.stringify(tr));
+} else {
+  check('未触及止损时持仓保留且浮动盈亏随 M1 更新', tr.positions === 1,
+    JSON.stringify({ tr, low: nextM1 && nextM1.low }));
+}
+
+console.log('通过:');
+ok.forEach((x) => console.log('  ✓ ' + x));
+if (bad.length) {
+  console.log('失败:');
+  bad.forEach((x) => console.log('  ✗ ' + x));
+}
+console.log('控制台错误:', errors.length ? errors.join(' | ') : '(无)');
+await browser.close();
+process.exitCode = bad.length || errors.length ? 1 : 0;

@@ -24,7 +24,11 @@
     "verify:multi": "node tools/verify13.mjs",
     "verify:levels": "node tools/verify14.mjs",
     "verify:float": "node tools/verify15.mjs",
-    "verify:reason": "node tools/verify16.mjs"
+    "verify:reason": "node tools/verify16.mjs",
+    "verify:stats": "node tools/verify18.mjs",
+    "verify:stats-advanced": "node tools/verify19.mjs",
+    "verify:period": "node tools/verify20.mjs",
+    "verify:resolution": "node tools/verify21.mjs"
   },
   "license": "MIT",
   "type": "commonjs",

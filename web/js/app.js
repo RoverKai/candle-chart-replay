@@ -7,10 +7,12 @@
   var $ = function (id) { return document.getElementById(id); };
 
   var PERIOD_LABELS = {
-    1: 'M1', 5: 'M5', 15: 'M15', 30: 'M30', 60: 'H1',
+    1: 'M1', 3: 'M3', 5: 'M5', 15: 'M15', 30: 'M30', 60: 'H1',
     240: 'H4', 1440: 'D1', 10080: 'W1', 43200: 'MN'
   };
   var PERIOD_ORDER = [1, 5, 15, 30, 60, 240, 1440, 10080, 43200];
+  var RESOLUTION_OPTIONS = [1, 3, 5, 15, 30, 60, 240, 1440];
+  var PLAY_RES_KEY = 'kline-replay:play-resolution';
   var SPLITTER_SIZE = 8;        // 与 CSS --splitter-size 保持一致
   var MIN_PANE_SIZE = 120;
 
@@ -112,7 +114,13 @@
     subMode: 'none',
     volVisible: true,     // 主图成交量柱
     showHistory: true,    // 图表上是否绘制已平仓的历史仓位
-    startTime: 0          // 回放起点 (时间戳, 跨窗格共用)
+    startTime: 0,         // 回放起点 (时间戳, 跨窗格共用)
+    cursorTime: 0,        // 自动模式当前回放游标时间戳 (跨周期切换保持不变)
+    autoCut: 0,           // 自动模式当前已显示数据的右边界 (切入显式分辨率时保持精确位置)
+    playResolution: 'auto', // 'auto' 或分钟数 (1/3/5/15/30/60/240/1440)
+    replayActive: false,  // 显式分辨率模式是否处于回放中
+    replayCut: 0,         // 显式分辨率模式全局截止边界 (已显示数据右边界, 秒)
+    baseCache: {}         // 基础源缓存: server:symbol -> { period, bars }
   };
 
   var styleCtx = null;      // { pane, id, dirty }: 正在编辑的画线样式
@@ -127,6 +135,20 @@
 
   function p0() { return state.panes[0]; }
   function activePane() { return state.panes[state.activeIndex] || state.panes[0]; }
+
+  function isExplicitMode() {
+    return typeof state.playResolution === 'number' && state.playResolution > 0;
+  }
+
+  function viewBarsOf(pane) {
+    return (isExplicitMode() && pane.viewBars) ? pane.viewBars : pane.bars;
+  }
+
+  function visibleBar(pane) {
+    if (!pane) return null;
+    var bars = viewBarsOf(pane);
+    return pane.cursor >= 0 ? bars[pane.cursor] || null : null;
+  }
 
   // 兼容老的调试/测试钩子
   Object.defineProperties(state, {
@@ -247,6 +269,7 @@
       series: candle,
       getBars: function () { return pane.bars; },
       getCursor: function () { return pane.cursor; },
+      getViewBars: function () { return viewBarsOf(pane); },
       onChange: function () {
         persistDrawings(pane);
         if (styleCtx && styleCtx.pane === pane && !pane.drawLayer.getDrawing(styleCtx.id)) {
@@ -270,10 +293,23 @@
       showHistory: state.showHistory,
       getBars: function () { return pane.bars; },
       getCursor: function () { return pane.cursor; },
+      getMarketBar: function () { return visibleBar(pane); },
+      getPlayheadTime: function () {
+        if (!isExplicitMode()) return null;
+        if (state.replayActive) return window.ReplayEngine.activeStepTime(state.replayCut, state.playResolution);
+        var b = visibleBar(pane);
+        return b ? b.time : null;
+      },
       getPlotWidth: function () { try { return chart.timeScale().width(); } catch (e) { return 0; } },
       getPriceAt: function (y) { return candle.coordinateToPrice(y); },
+      getBasisPeriod: function () {
+        if (!isExplicitMode()) return pane.period;
+        var b = baseBarsNow();
+        return b ? b.period : pane.period;
+      },
       onUpdate: function () {
         if (pane.index === state.activeIndex) renderTradePanel();
+        if (statsCtx && statsCtx.pane === pane) renderStatsDialog();
         saveTrades(pane);
         if (pane.drawLayer) pane.drawLayer.requestRedraw();
       },
@@ -293,13 +329,14 @@
       var d = param.seriesData.get(candle);
       if (!d) { paneUpdateLegendLast(pane); return; }
       var idx = -1;
-      var lo = 0, hi = Math.min(pane.cursor, pane.bars.length - 1);
+      var cbars = viewBarsOf(pane);
+      var lo = 0, hi = Math.min(pane.cursor, cbars.length - 1);
       while (lo <= hi) {
         var mid = (lo + hi) >> 1;
-        if (pane.bars[mid].time === param.time) { idx = mid; break; }
-        if (pane.bars[mid].time < param.time) lo = mid + 1; else hi = mid - 1;
+        if (cbars[mid].time === param.time) { idx = mid; break; }
+        if (cbars[mid].time < param.time) lo = mid + 1; else hi = mid - 1;
       }
-      var prev = idx > 0 ? pane.bars[idx - 1] : null;
+      var prev = idx > 0 ? cbars[idx - 1] : null;
       var vol = param.seriesData.get(volume);
       renderLegend(pane, {
         open: d.open, high: d.high, low: d.low, close: d.close,
@@ -333,6 +370,7 @@
 
   function destroyPane(pane) {
     if (styleCtx && styleCtx.pane === pane) closeStylePanel();
+    if (statsCtx && statsCtx.pane === pane) closeStatsDialog();
     flushLevelPanelForPane(pane);
     if (closeReasonCtx && closeReasonCtx.pane === pane) closeReasonDialog();
     cancelTradeSave(pane);
@@ -348,6 +386,7 @@
   function setActive(index) {
     if (state.activeIndex === index) return;
     closeStylePanel();
+    closeStatsDialog();
     closeLevelPanel();
     closeReasonDialog();
     clearEntryDraft();
@@ -402,9 +441,16 @@
       });
       pane.bars = bars;
       pane.digits = res.digits;
+      pane.viewBars = null;
       pane.cursor = bars.length - 1;
       pane.sessionStart = Math.max(0, bars.length - 1 - 500);
-      if (opts.restore && pane.index === 0) applySavedCursorBeforeRender(pane, bars);
+      if (isExplicitMode()) {
+        var explicitView = projectViewForPane(pane, state.replayActive ? state.replayCut : 0);
+        pane.viewBars = explicitView.bars;
+        pane.cursor = explicitView.bars.length - 1;
+      } else if (opts.restore && pane.index === 0) {
+        applySavedCursorBeforeRender(pane, bars);
+      }
       if (pane.index === 0) state.digits = res.digits;
 
       pane.candle.applyOptions({
@@ -413,9 +459,17 @@
       pane.drawLayer.setDigits(res.digits);
 
       pane.ind = {};
+      pane._indAux = {};
       computeIndicators(pane);
       paneBuildSeries(pane);
       paneApplyAll(pane, true);
+      if (isExplicitMode()) {
+        pane._renderedView = viewBarsOf(pane);
+        pane._renderedCount = pane.cursor + 1;
+      } else {
+        pane._renderedView = null;
+        pane._renderedCount = 0;
+      }
       paneFocus(pane);
 
       loadDrawings(pane);
@@ -427,12 +481,437 @@
       }
 
       pane.book.setContext({ symbol: state.symbol, digits: res.digits, bars: bars });
+      applyBookMarket(pane);
       loadTrades(pane);
 
       if (activePane() === pane) syncPeriodBar(pane);
       updateReplayBadge();
       paneUpdateLegendLast(pane);
+      if (state.panes.length === 1 && pane === p0() && !isExplicitMode()) {
+        var pb = pane.bars[pane.cursor];
+        state.cursorTime = pb ? pb.time : 0;
+        state.autoCut = pb ? pb.time + pane.period * 60 : 0;
+      }
       return pane;
+    });
+  }
+
+  /* ============================================================ 播放分辨率 / 投影 */
+
+  function readPlayResolution() {
+    try {
+      var v = localStorage.getItem(PLAY_RES_KEY);
+      if (!v || v === 'auto') return 'auto';
+      var n = parseInt(v, 10);
+      return RESOLUTION_OPTIONS.indexOf(n) >= 0 ? n : 'auto';
+    } catch (e) { return 'auto'; }
+  }
+
+  function savePlayResolution() {
+    try { localStorage.setItem(PLAY_RES_KEY, String(state.playResolution)); } catch (e) { }
+  }
+
+  function symbolBasePeriod() {
+    var avail = availablePeriods().slice().sort(function (a, b) { return a - b; });
+    return avail.length ? avail[0] : 0;
+  }
+
+  function resolutionAvailable(r) {
+    var bp = symbolBasePeriod();
+    return !!bp && RESOLUTION_OPTIONS.indexOf(r) >= 0 && r >= bp;
+  }
+
+  function baseKeyOf() { return state.serverId + ':' + state.symbol; }
+
+  function baseBarsNow() {
+    var e = state.baseCache[baseKeyOf()];
+    return e && e.bars && e.bars.length ? e : null;
+  }
+
+  function ensureBaseBars() {
+    var key = baseKeyOf(), bp = symbolBasePeriod();
+    if (!bp) return Promise.reject(new Error('没有可用周期'));
+    var cached = state.baseCache[key];
+    if (cached && cached.period === bp && cached.bars && cached.bars.length) return Promise.resolve(cached);
+    var url = '/api/bars?server=' + encodeURIComponent(state.serverId) +
+      '&symbol=' + encodeURIComponent(state.symbol) + '&period=' + bp;
+    return fetch(url).then(function (r) { return r.json(); }).then(function (res) {
+      if (res.error) throw new Error(res.error);
+      var entry = {
+        period: bp,
+        digits: res.digits,
+        bars: res.bars.map(function (b) {
+          return { time: b[0], open: b[1], high: b[2], low: b[3], close: b[4], volume: b[5] };
+        })
+      };
+      state.baseCache[key] = entry;
+      return entry;
+    });
+  }
+
+  function syncResolutionSelect() {
+    var sel = $('playResolutionSelect');
+    if (!sel) return;
+    if (isExplicitMode() && !resolutionAvailable(state.playResolution)) {
+      state.playResolution = 'auto';
+      savePlayResolution();
+    }
+    for (var i = 0; i < sel.options.length; i++) {
+      var o = sel.options[i];
+      if (o.value === 'auto') { o.disabled = false; o.title = '跟随图表周期（现有行为）'; continue; }
+      var r = parseInt(o.value, 10);
+      var ok = resolutionAvailable(r);
+      o.disabled = !ok;
+      if (ok) {
+        var bp = symbolBasePeriod();
+        o.title = r === 3
+          ? '每步推进 3M，由 ' + perLabel(bp) + ' K 线合成'
+          : '每步推进 ' + perLabel(r) + '，高周期 K 线实时合成';
+      } else {
+        o.title = '当前品种缺少足够细的基础数据（需要 ' + perLabel(r) + ' 或更细周期）';
+      }
+    }
+    sel.value = String(state.playResolution);
+  }
+
+  function projectViewForPane(pane, cut) {
+    if (!(isExplicitMode() && state.replayActive && cut > 0)) {
+      return { bars: pane.bars, partialIndex: -1 };
+    }
+    var base = baseBarsNow();
+    return window.ReplayEngine.projectBars(
+      pane.bars, pane.period,
+      base ? base.bars : null, base ? base.period : 0, cut
+    );
+  }
+
+  function applyBookMarket(pane) {
+    if (!pane || !pane.book) return;
+    var b = visibleBar(pane);
+    if (!isExplicitMode() || !b) {
+      if (pane.book.setMarket) pane.book.setMarket(null);
+      return;
+    }
+    var t = b.time;
+    if (state.replayActive) {
+      var bt = lastRevealedBaseTime(state.replayCut);
+      // 仅当基础源最后已揭示时间落在当前可见 K 线桶内时使用它;
+      // W1/MN 不合成 partial 或原生高周期落后时回退到该 K 线自身时间, 避免时间与价格错位
+      if (bt && b.time <= bt && bt < b.time + pane.period * 60) t = bt;
+    } else {
+      var exBase = baseBarsNow();
+      var exLast = (exBase && exBase.bars.length) ? exBase.bars[exBase.bars.length - 1].time : 0;
+      if (exLast > b.time && exLast < b.time + pane.period * 60) t = exLast;
+    }
+    if (pane.book.setMarket) pane.book.setMarket({ time: t, close: b.close, bar: b });
+  }
+
+  /** 返回截止到 cut 时最后已揭示的基础源 K 线开盘时间; 无基础源/尚无数据返回 0 */
+  function lastRevealedBaseTime(cut) {
+    var base = baseBarsNow();
+    if (!base || !base.bars.length || !cut) return 0;
+    var step = base.period * 60;
+    var lo = 0, hi = base.bars.length, ans = -1;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (base.bars[mid].time + step <= cut) { ans = mid; lo = mid + 1; } else hi = mid;
+    }
+    return ans >= 0 ? base.bars[ans].time : 0;
+  }
+
+  /** 窗格中最后一根在 cut 之前已完整结束的原生 K 线开盘时间 */
+  function lastCompleteBarTime(pane, cut) {
+    if (!pane || !pane.bars.length) return 0;
+    var step = pane.period * 60;
+    var lo = 0, hi = pane.bars.length, ans = -1;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (pane.bars[mid].time + step <= cut) { ans = mid; lo = mid + 1; } else hi = mid;
+    }
+    return ans >= 0 ? pane.bars[ans].time : 0;
+  }
+
+  function explicitBounds() {
+    var R = state.playResolution;
+    var step = R * 60;
+    var base = baseBarsNow();
+    var firstT = Infinity, lastEnd = -Infinity;
+    if (base) {
+      firstT = base.bars[0].time;
+      lastEnd = base.bars[base.bars.length - 1].time + base.period * 60;
+    } else {
+      state.panes.forEach(function (p) {
+        if (!p.bars.length) return;
+        firstT = Math.min(firstT, p.bars[0].time);
+        lastEnd = Math.max(lastEnd, p.bars[p.bars.length - 1].time + p.period * 60);
+      });
+    }
+    if (!isFinite(firstT) || !isFinite(lastEnd)) return { minCut: 0, maxCut: 0, latestEnd: 0, step: step };
+    var firstEnd = firstT + (base ? base.period * 60 : step);
+    var minCut = Math.ceil(firstEnd / step) * step;
+    var maxCut = lastEnd;
+    if (maxCut < minCut) { minCut = lastEnd; maxCut = lastEnd; }
+    return { minCut: minCut, maxCut: maxCut, latestEnd: lastEnd, step: step };
+  }
+
+  function clampExplicitCut(cut) {
+    var b = explicitBounds();
+    if (!b.maxCut) return cut;
+    if (cut < b.minCut) return b.minCut;
+    if (cut > b.maxCut) return b.maxCut;
+    return cut;
+  }
+
+  function refreshExplicitPanes(opts) {
+    if (!isExplicitMode()) return;
+    state.panes.forEach(function (pane) {
+      if (!pane.bars.length) { pane.viewBars = null; pane.cursor = -1; return; }
+      var res = projectViewForPane(pane, state.replayActive ? state.replayCut : 0);
+      var prevView = pane._renderedView;
+      var prevCount = pane._renderedCount || 0;
+      var nextBars = state.replayActive ? res.bars : pane.bars;
+      var newLen = nextBars.length;
+      pane.viewBars = nextBars;
+      pane.cursor = newLen - 1;
+      var canInc = !(opts && opts.full) && prevView && prevCount > 0 &&
+        newLen >= prevCount && newLen - prevCount <= 2000 &&
+        prevView[prevCount - 1] && nextBars[prevCount - 1] &&
+        prevView[prevCount - 1].time === nextBars[prevCount - 1].time &&
+        prevView[0] && nextBars[0] && prevView[0].time === nextBars[0].time;
+      if (!(canInc && updateExplicitIndicators(pane, prevCount, newLen))) {
+        pane.ind = {};
+        pane._indAux = {};
+        computeIndicators(pane);
+      }
+      if (canInc) {
+        paneUpdateAt(pane, prevCount - 1);
+        for (var idx = prevCount; idx < newLen; idx++) paneUpdateAt(pane, idx);
+        if (pane.drawLayer) pane.drawLayer.requestRedraw();
+      } else {
+        paneApplyAll(pane, true);
+      }
+      pane._renderedView = nextBars;
+      pane._renderedCount = newLen;
+      if (opts && opts.focus && pane.cursor >= 0) paneFocus(pane);
+      applyBookMarket(pane);
+      paneUpdateLegendLast(pane);
+      if (pane.drawLayer) pane.drawLayer.requestRedraw();
+    });
+    renderTradePanel();
+    updateStatus();
+    updateReplayBadge();
+    savePosition();
+  }
+
+  function applyExplicitCut(cut, opts) {
+    if (!isExplicitMode() || !cut) return;
+    opts = opts || {};
+    var oldCut = state.replayActive ? state.replayCut : 0;
+    state.replayActive = true;
+    state.replayCut = cut;
+    refreshExplicitPanes({ focus: !!opts.focus });
+    if (opts.reveal && oldCut > 0 && cut > oldCut) {
+      var base = baseBarsNow();
+      if (base) {
+        var step = base.period * 60;
+        var revealed = [];
+        // 二分定位新揭示区间起点, 避免每步线性扫描全部基础 K 线
+        var lo = 0, hi = base.bars.length;
+        while (lo < hi) {
+          var mid = (lo + hi) >> 1;
+          if (base.bars[mid].time + step > oldCut) hi = mid; else lo = mid + 1;
+        }
+        for (var i = lo; i < base.bars.length; i++) {
+          var b = base.bars[i];
+          if (b.time + step > cut) break;
+          revealed.push(b);
+        }
+        if (revealed.length) {
+          state.panes.forEach(function (p) {
+            if (p.book && p.book.onRevealBars) p.book.onRevealBars(revealed);
+            applyBookMarket(p);
+            if (p.drawLayer) p.drawLayer.requestRedraw();
+          });
+          renderTradePanel();
+          if (statsCtx && statsCtx.pane) renderStatsDialog();
+        }
+      }
+    }
+    if (atCutoffEnd()) stopPlay();
+  }
+
+  function explicitAtEnd() {
+    if (!state.replayActive) return true;
+    var b = explicitBounds();
+    return !b.maxCut || state.replayCut >= b.maxCut;
+  }
+
+  function explicitStep(dir, keepPlaying) {
+    if (!keepPlaying) stopPlay();
+    if (!isExplicitMode()) return;
+    var b = explicitBounds();
+    if (!b.maxCut) return;
+    if (!state.replayActive) {
+      if (dir > 0) { hint('已经是最新一根，先回退再播放'); return; }
+      var enterCut = window.ReplayEngine.activeStepTime(b.latestEnd, state.playResolution);
+      if (enterCut < b.minCut) enterCut = b.minCut;
+      applyExplicitCut(enterCut, { reveal: false });
+      return;
+    }
+    var next = window.ReplayEngine.stepCut(state.replayCut, state.playResolution, dir);
+    if (dir > 0) {
+      if (state.replayCut >= b.maxCut) { hint('已经是最新一根，先回退再播放'); return; }
+      if (next > b.maxCut) next = b.maxCut;
+    } else {
+      if (state.replayCut <= b.minCut) { hint('已经是第一根'); return; }
+      if (next < b.minCut) next = b.minCut;
+    }
+    applyExplicitCut(next, { reveal: dir > 0 });
+  }
+
+  function explicitSetCutFromSlider(idx) {
+    if (!isExplicitMode()) return;
+    var b = explicitBounds();
+    if (!b.maxCut || !b.step) return;
+    stopPlay();
+    var count = b.maxCut > b.minCut
+      ? Math.ceil((b.maxCut - b.minCut) / b.step) + 1 : 1;
+    if (idx >= count - 1) {
+      state.replayActive = false;
+      state.replayCut = 0;
+      refreshExplicitPanes({ focus: false });
+      return;
+    }
+    var cut = b.minCut + idx * b.step;
+    if (cut > b.maxCut) cut = b.maxCut;
+    if (cut < b.minCut) cut = b.minCut;
+    if (state.replayActive && cut === state.replayCut) { updateStatus(); return; }
+    var oldCut = state.replayActive ? state.replayCut : 0;
+    applyExplicitCut(cut, { reveal: oldCut > 0 && cut > oldCut });
+  }
+
+  function restoreExplicitPosition() {
+    var data = readSavedPosition();
+    if (!data) return false;
+    var cut = Number(data.cut);
+    if (data.replay && isFinite(cut) && cut > 0) {
+      cut = clampExplicitCut(cut);
+      state.replayActive = true;
+      state.replayCut = cut;
+      if (data.start) state.startTime = data.start;
+      hint('已回到上次的播放位置 · ' +
+        fmtTime(window.ReplayEngine.activeStepTime(cut, state.playResolution)));
+      return true;
+    }
+    var cur = Number(data.cursor);
+    if (isFinite(cur) && cur > 0) {
+      state.replayActive = true;
+      state.replayCut = clampExplicitCut(cur + (baseBarsNow() ? baseBarsNow().period * 60 : 60));
+      if (data.start) state.startTime = data.start;
+      return true;
+    }
+    return false;
+  }
+
+  function syncAutoCutFromCursor() {
+    if (isExplicitMode()) return;
+    var d = driverPane();
+    if (!d || !d.bars.length) return;
+    var b = d.bars[d.cursor];
+    if (b) state.autoCut = b.time + d.period * 60;
+  }
+
+  function resetPanesToAutoView() {
+    state.panes.forEach(function (pane) {
+      pane.viewBars = null;
+      pane._renderedView = null;
+      pane._renderedCount = 0;
+      pane.cursor = pane.bars.length - 1;
+      pane.ind = {};
+      pane._indAux = {};
+      if (pane.cursor >= 0) computeIndicators(pane);
+      paneApplyAll(pane, true);
+      if (pane.book && pane.book.setMarket) pane.book.setMarket(null);
+      paneUpdateLegendLast(pane);
+      if (pane.drawLayer) pane.drawLayer.requestRedraw();
+    });
+  }
+
+  function switchPlayResolution(value) {
+    stopPlay();
+    var R = value === 'auto' ? 'auto' : parseInt(value, 10);
+    if (R !== 'auto' && !resolutionAvailable(R)) {
+      hint('当前品种缺少足够细的基础数据');
+      syncResolutionSelect();
+      return;
+    }
+    if (R === state.playResolution) { syncResolutionSelect(); return; }
+    if (R === 'auto') {
+      var wasActive = isExplicitMode() && state.replayActive;
+      var oldCut = state.replayCut;
+      var oldRes = state.playResolution;
+      state.playResolution = 'auto';
+      savePlayResolution();
+      state.replayActive = false;
+      state.replayCut = 0;
+      resetPanesToAutoView();
+      syncResolutionSelect();
+      if (wasActive && oldCut > 0) {
+        var d = driverPane();
+        var t = lastCompleteBarTime(d, oldCut) ||
+          lastRevealedBaseTime(oldCut) || window.ReplayEngine.activeStepTime(oldCut, oldRes);
+        state.startTime = state.startTime || 0;
+        state.autoCut = oldCut;
+        applyCursorTime(t);
+      } else {
+        var d0 = driverPane();
+        var b0 = d0 && d0.bars.length ? d0.bars[d0.cursor] : null;
+        state.cursorTime = b0 ? b0.time : 0;
+        syncAutoCutFromCursor();
+        renderTradePanel();
+        updateStatus();
+        updateReplayBadge();
+        savePosition();
+      }
+      return;
+    }
+    var wasExplicit = isExplicitMode();
+    var startNow = function () {
+      if (!resolutionAvailable(R)) {
+        syncResolutionSelect();
+        return;
+      }
+      if (wasExplicit) {
+        state.playResolution = R;
+        savePlayResolution();
+        syncResolutionSelect();
+        refreshExplicitPanes({ focus: false });
+        return;
+      }
+      var wasReplay = !atCutoffEnd();
+      var cut = wasReplay ? (state.autoCut || 0) : 0;
+      if (wasReplay && !cut && state.cursorTime) {
+        var d = driverPane();
+        cut = state.cursorTime + (d ? d.period * 60 : 60);
+      }
+      state.playResolution = R;
+      savePlayResolution();
+      if (wasReplay && cut > 0) {
+        cut = clampExplicitCut(cut);
+        state.replayActive = true;
+        state.replayCut = cut;
+      } else {
+        state.replayActive = false;
+        state.replayCut = 0;
+      }
+      syncResolutionSelect();
+      refreshExplicitPanes({ focus: !!wasReplay });
+    };
+    if (baseBarsNow()) { startNow(); return; }
+    hint('正在加载 ' + perLabel(symbolBasePeriod()) + ' 基础数据…');
+    ensureBaseBars().then(startNow).catch(function (e) {
+      hint('基础数据加载失败: ' + e.message);
+      syncResolutionSelect();
     });
   }
 
@@ -458,17 +937,34 @@
   function selectPeriod(period) {
     var pane = activePane();
     if (!pane || period === pane.period) { syncPeriodBar(pane); return; }
-    var keepT = cutoffTime();
-    var multi = state.panes.length > 1;
-    paneLoad(pane, period, { restore: !multi && pane === p0() }).then(function () {
-      if (!multi && pane === p0()) {
-        // 单窗格: 回到该周期自己的记忆点 (没有就停在最新)
-        if (!restorePosition()) setCutoff(cutoffTime());
-      } else if (keepT) {
-        // 多窗格: 时间轴共享, 换周期只改变显示粒度, 时刻不动
-        setCutoff(keepT);
+    if (isExplicitMode()) {
+      stopPlay();
+      paneLoad(pane, period, { restore: false }).then(function () {
+        if (isExplicitMode()) refreshExplicitPanes({ focus: false });
+        updateStatus();
+        saveSession();
+      }).catch(function (e) { hint('载入失败: ' + e.message); });
+      syncPeriodBar(pane);
+      saveSession();
+      return;
+    }
+    // 切换周期保持同一个游标时间点: 不因周期变粗/变细跳走
+    var keepCursor = state.cursorTime || cutoffTime();
+    var keepAutoCut = state.autoCut;
+    var wasAtEnd = atLatestCursor();
+    paneLoad(pane, period, { restore: false }).then(function () {
+      if (wasAtEnd) {
+        // 原本就在最新一根 (非回放状态) -> 新周期也停在最新
+        var d = driverPane();
+        if (d && d.bars.length) setCutoff(d.bars[d.bars.length - 1].time);
+        else updateStatus();
+      } else if (keepCursor) {
+        applyCursorTime(keepCursor);
+        if (keepAutoCut) state.autoCut = keepAutoCut;
+      } else {
+        updateStatus();
       }
-      updateStatus();
+      saveSession();
     }).catch(function (e) { hint('载入失败: ' + e.message); });
     // paneLoad 会同步写入 pane.period, 不必等数据回来才切高亮
     syncPeriodBar(pane);
@@ -521,8 +1017,9 @@
 
   /** 按需计算指标; 已缓存的键直接复用, 关闭再打开不需要重算 */
   function computeIndicators(pane, keys) {
-    var b = pane.bars;
+    var b = viewBarsOf(pane);
     var ind = pane.ind || (pane.ind = {});
+    var aux = pane._indAux || (pane._indAux = {});
     (keys || enabledIndicatorKeys()).forEach(function (key) {
       if (ind[key]) return;
       if (key === 'ma5') ind.ma5 = Indicators.sma(b, 5);
@@ -531,9 +1028,125 @@
       else if (key === 'ma60') ind.ma60 = Indicators.sma(b, 60);
       else if (key === 'ema20') ind.ema20 = Indicators.ema(b, 20);
       else if (key === 'boll') ind.boll = Indicators.boll(b, 20, 2);
-      else if (key === 'macd') ind.macd = Indicators.macd(b, 12, 26, 9);
-      else if (key === 'rsi') ind.rsi = Indicators.rsi(b, 14);
+      else if (key === 'macd') {
+        if (Indicators.macdDetail) {
+          var md = Indicators.macdDetail(b, 12, 26, 9);
+          ind.macd = { macd: md.macd, signal: md.signal, hist: md.hist };
+          aux.macd = { ef: md.ef, es: md.es, dea: md.dea };
+        } else ind.macd = Indicators.macd(b, 12, 26, 9);
+      }
+      else if (key === 'rsi') {
+        if (Indicators.rsiDetail) {
+          var rd = Indicators.rsiDetail(b, 14);
+          ind.rsi = rd.rsi;
+          aux.rsi = { gain: rd.gain, loss: rd.loss };
+        } else ind.rsi = Indicators.rsi(b, 14);
+      }
     });
+  }
+
+  /** 显式分辨率回放: 只更新指标尾部变化, 避免每步对整段可见历史全量重算 */
+  function updateExplicitIndicators(pane, prevCount, newLen) {
+    if (!pane.ind || !pane._indAux) return false;
+    var keys = enabledIndicatorKeys();
+    for (var ki = 0; ki < keys.length; ki++) {
+      if (!pane.ind[keys[ki]]) return false;
+      if (keys[ki] === 'macd' && !pane._indAux.macd) return false;
+      if (keys[ki] === 'rsi' && !pane._indAux.rsi) return false;
+    }
+    var vb = viewBarsOf(pane);
+    var start = Math.max(0, prevCount - 1);
+    function trimTo(arr, len) { if (!arr) return; if (arr.length > len) arr.length = len; }
+
+    keys.forEach(function (key) {
+      var k, j;
+      if (key === 'ma5' || key === 'ma10' || key === 'ma20' || key === 'ma60') {
+        var n = parseInt(key.slice(2), 10);
+        var arr = pane.ind[key];
+        trimTo(arr, start);
+        for (k = start; k < newLen; k++) {
+          if (k < n - 1) { arr[k] = null; continue; }
+          var sum = 0;
+          for (j = k - n + 1; j <= k; j++) sum += vb[j].close;
+          arr[k] = { time: vb[k].time, value: sum / n };
+        }
+      } else if (key === 'ema20') {
+        var emaArr = pane.ind.ema20;
+        trimTo(emaArr, start);
+        var ek = 2 / 21;
+        for (k = start; k < newLen; k++) {
+          if (k < 19) { emaArr[k] = null; continue; }
+          var ev;
+          if (k === 19) {
+            var esum = 0;
+            for (j = 0; j < 20; j++) esum += vb[j].close;
+            ev = esum / 20;
+          } else {
+            ev = vb[k].close * ek + emaArr[k - 1].value * (1 - ek);
+          }
+          emaArr[k] = { time: vb[k].time, value: ev };
+        }
+      } else if (key === 'boll') {
+        var bo = pane.ind.boll;
+        trimTo(bo.mid, start); trimTo(bo.upper, start); trimTo(bo.lower, start);
+        for (k = start; k < newLen; k++) {
+          if (k < 19) { bo.mid[k] = null; bo.upper[k] = null; bo.lower[k] = null; continue; }
+          var bsum = 0;
+          for (j = k - 19; j <= k; j++) bsum += vb[j].close;
+          var m = bsum / 20, varSum = 0;
+          for (j = k - 19; j <= k; j++) { var bd = vb[j].close - m; varSum += bd * bd; }
+          var sd = Math.sqrt(varSum / 20);
+          bo.mid[k] = { time: vb[k].time, value: m };
+          bo.upper[k] = { time: vb[k].time, value: m + 2 * sd };
+          bo.lower[k] = { time: vb[k].time, value: m - 2 * sd };
+        }
+      } else if (key === 'macd') {
+        var aux = pane._indAux.macd;
+        var mo = pane.ind.macd;
+        trimTo(mo.macd, start); trimTo(mo.signal, start); trimTo(mo.hist, start);
+        trimTo(aux.ef, start); trimTo(aux.es, start); trimTo(aux.dea, start);
+        var kf = 2 / 13, ks = 2 / 27, kg = 2 / 10;
+        for (k = start; k < newLen; k++) {
+          var close = vb[k].close;
+          var ef = k === 0 ? close : close * kf + aux.ef[k - 1] * (1 - kf);
+          var es2 = k === 0 ? close : close * ks + aux.es[k - 1] * (1 - ks);
+          var dif = ef - es2;
+          var dea = k === 0 ? dif : dif * kg + aux.dea[k - 1] * (1 - kg);
+          aux.ef[k] = ef; aux.es[k] = es2; aux.dea[k] = dea;
+          mo.macd[k] = { time: vb[k].time, value: dif };
+          mo.signal[k] = { time: vb[k].time, value: dea };
+          var hv = (dif - dea) * 2;
+          mo.hist[k] = {
+            time: vb[k].time, value: hv,
+            color: hv >= 0 ? 'rgba(38,166,154,.55)' : 'rgba(239,83,80,.55)'
+          };
+        }
+      } else if (key === 'rsi') {
+        var ra = pane._indAux.rsi;
+        var rsiArr = pane.ind.rsi;
+        trimTo(rsiArr, start); trimTo(ra.gain, start); trimTo(ra.loss, start);
+        var rn = 14;
+        for (k = start; k < newLen; k++) {
+          if (k < rn) { rsiArr[k] = null; ra.gain[k] = null; ra.loss[k] = null; continue; }
+          var g, l;
+          if (k === rn) {
+            g = 0; l = 0;
+            for (j = 1; j <= rn; j++) {
+              var rd0 = vb[j].close - vb[j - 1].close;
+              if (rd0 >= 0) g += rd0; else l -= rd0;
+            }
+            g /= rn; l /= rn;
+          } else {
+            var rd1 = vb[k].close - vb[k - 1].close;
+            g = (ra.gain[k - 1] * (rn - 1) + (rd1 > 0 ? rd1 : 0)) / rn;
+            l = (ra.loss[k - 1] * (rn - 1) + (rd1 < 0 ? -rd1 : 0)) / rn;
+          }
+          ra.gain[k] = g; ra.loss[k] = l;
+          rsiArr[k] = { time: vb[k].time, value: l === 0 ? 100 : 100 - 100 / (1 + g / l) };
+        }
+      }
+    });
+    return true;
   }
 
   function applyVolumeVisibility(pane) {
@@ -604,9 +1217,10 @@
   function paneApplyAll(pane, full) {
     var n = pane.cursor + 1;
     var ind = pane.ind;
+    var vbars = viewBarsOf(pane);
 
     if (full) {
-      var slice = pane.bars.slice(0, n);
+      var slice = vbars.slice(0, n);
       pane.candle.setData(slice);
       // 即使成交量隐藏也要同步数据: 否则切周期后 series 还留着旧周期的时间轴, 重新打开会跳视图
       var vc = ChartStyle.volumeColors();
@@ -628,30 +1242,38 @@
       }
       if (pane.subSeries.rsi) pane.subSeries.rsi.setData(pick(ind.rsi, n));
     } else {
-      var bar = pane.bars[n - 1];
+      var bar = vbars[n - 1];
       if (!bar) return;
-      pane.candle.update(bar);
-      var barVolColor = ChartStyle.volumeColors();
-      pane.volume.update({
-        time: bar.time, value: bar.volume,
-        color: bar.close >= bar.open ? barVolColor.up : barVolColor.down
-      });
-      ['ma5', 'ma10', 'ma20', 'ma60', 'ema20'].forEach(function (k) {
-        if (pane.overlays[k] && ind[k][n - 1]) pane.overlays[k].update(ind[k][n - 1]);
-      });
-      if (pane.overlays.boll_upper) {
-        if (ind.boll.upper[n - 1]) pane.overlays.boll_upper.update(ind.boll.upper[n - 1]);
-        if (ind.boll.mid[n - 1]) pane.overlays.boll_mid.update(ind.boll.mid[n - 1]);
-        if (ind.boll.lower[n - 1]) pane.overlays.boll_lower.update(ind.boll.lower[n - 1]);
-      }
-      if (pane.subSeries.hist) {
-        if (ind.macd.hist[n - 1]) pane.subSeries.hist.update(ind.macd.hist[n - 1]);
-        if (ind.macd.macd[n - 1]) pane.subSeries.macd.update(ind.macd.macd[n - 1]);
-        if (ind.macd.signal[n - 1]) pane.subSeries.signal.update(ind.macd.signal[n - 1]);
-      }
-      if (pane.subSeries.rsi && ind.rsi[n - 1]) pane.subSeries.rsi.update(ind.rsi[n - 1]);
+      paneUpdateAt(pane, n - 1);
     }
     if (pane.drawLayer) pane.drawLayer.requestRedraw();
+  }
+
+  function paneUpdateAt(pane, idx) {
+    var vbars = viewBarsOf(pane);
+    var bar = vbars[idx];
+    if (!bar) return;
+    var ind = pane.ind || {};
+    pane.candle.update(bar);
+    var barVolColor = ChartStyle.volumeColors();
+    pane.volume.update({
+      time: bar.time, value: bar.volume,
+      color: bar.close >= bar.open ? barVolColor.up : barVolColor.down
+    });
+    ['ma5', 'ma10', 'ma20', 'ma60', 'ema20'].forEach(function (k) {
+      if (pane.overlays[k] && ind[k] && ind[k][idx]) pane.overlays[k].update(ind[k][idx]);
+    });
+    if (pane.overlays.boll_upper) {
+      if (ind.boll && ind.boll.upper[idx]) pane.overlays.boll_upper.update(ind.boll.upper[idx]);
+      if (ind.boll && ind.boll.mid[idx]) pane.overlays.boll_mid.update(ind.boll.mid[idx]);
+      if (ind.boll && ind.boll.lower[idx]) pane.overlays.boll_lower.update(ind.boll.lower[idx]);
+    }
+    if (pane.subSeries.hist) {
+      if (ind.macd && ind.macd.hist[idx]) pane.subSeries.hist.update(ind.macd.hist[idx]);
+      if (ind.macd && ind.macd.macd[idx]) pane.subSeries.macd.update(ind.macd.macd[idx]);
+      if (ind.macd && ind.macd.signal[idx]) pane.subSeries.signal.update(ind.macd.signal[idx]);
+    }
+    if (pane.subSeries.rsi && ind.rsi && ind.rsi[idx]) pane.subSeries.rsi.update(ind.rsi[idx]);
   }
 
   function paneFocus(pane) {
@@ -718,6 +1340,7 @@
     paneUpdateLegendLast(pane);
   }
 
+  /** 把游标时间广播给所有窗格; 多窗格时高周期只显示已经收完的 K 线 */
   function paneSetByTime(pane, t) {
     if (!pane.bars.length || !t) return;
     // 高周期 K 线必须等驱动窗格走完它覆盖的全部低周期 K 线后才能出现:
@@ -760,8 +1383,20 @@
   }
 
   function atCutoffEnd() {
+    if (isExplicitMode()) return explicitAtEnd();
     var d = driverPane();
     return !d || !d.bars.length || d.cursor >= d.bars.length - 1;
+  }
+
+  /** 是否真正停在驱动周期最后一根 K 线 (区别于切到更短历史周期后被数据末端截断) */
+  function atLatestCursor() {
+    if (isExplicitMode()) return explicitAtEnd();
+    if (!atCutoffEnd()) return false;
+    var d = driverPane();
+    if (!d || !d.bars.length) return false;
+    var last = d.bars[d.bars.length - 1];
+    var cur = state.cursorTime || cutoffTime();
+    return Math.abs(cur - last.time) < 1e-6;
   }
 
   function defaultStartTime() {
@@ -770,16 +1405,18 @@
     return d.bars[Math.max(0, d.bars.length - 1 - 500)].time;
   }
 
-  /** 把游标时间广播给所有窗格 */
-  function setCutoff(t) {
-    if (!t) return;
-    // 对齐到驱动窗格真实存在的一根 K 线, 避免跨周期时游标"落在两根之间"反复漂移
+  /** 应用统一的游标时间点 (精确时间戳, 高周期按不晚于该时刻的最后一根 K 线显示) */
+  function applyCursorTime(cursor) {
+    if (!cursor) return;
+    state.cursorTime = cursor;
     var d = driverPane();
+    var t = cursor;
     if (d && d.bars.length) {
-      var i = lastIndexAtOrBefore(d.bars, t);
-      if (i >= 0) t = d.bars[i].time;
+      var di = lastIndexAtOrBefore(d.bars, cursor);
+      if (di >= 0) t = d.bars[di].time;
     }
     state.panes.forEach(function (p) { paneSetByTime(p, t); });
+    if (!state.autoCut) state.autoCut = t + (d && d.period ? d.period * 60 : 0);
     renderTradePanel();
     updateStatus();
     savePosition();
@@ -787,9 +1424,23 @@
     if (atCutoffEnd()) stopPlay();
   }
 
+  /** 把时间戳对齐到驱动窗格真实存在的 K 线并广播给所有窗格 */
+  function setCutoff(t) {
+    if (!t) return;
+    // 对齐到驱动窗格真实存在的一根 K 线, 避免跨周期时游标"落在两根之间"反复漂移
+    var d = driverPane();
+    var aligned = t;
+    if (d && d.bars.length) {
+      var i = lastIndexAtOrBefore(d.bars, t);
+      if (i >= 0) aligned = d.bars[i].time;
+    }
+    state.autoCut = d && d.period ? aligned + d.period * 60 : aligned + 60;
+    applyCursorTime(aligned);
+  }
+
   function syncPanes() {
-    var t = cutoffTime();
-    if (t) setCutoff(t);
+    var cur = state.cursorTime || cutoffTime();
+    if (cur) applyCursorTime(cur);
   }
 
   /* ============================================================ 图例 / 角标 */
@@ -814,8 +1465,9 @@
   }
 
   function paneUpdateLegendLast(pane) {
-    var b = pane.bars[pane.cursor];
-    var prev = pane.cursor > 0 ? pane.bars[pane.cursor - 1] : null;
+    var vb = viewBarsOf(pane);
+    var b = pane.cursor >= 0 ? vb[pane.cursor] : null;
+    var prev = pane.cursor > 0 ? vb[pane.cursor - 1] : null;
     if (!b) {
       if (pane.els.legend) pane.els.legend.innerHTML = '';
       return;
@@ -828,7 +1480,7 @@
     var badge = $('replayBadge');
     if (!badge) return;
     var wasHidden = badge.hidden;
-    badge.hidden = atCutoffEnd();
+    badge.hidden = isExplicitMode() ? (!state.replayActive || explicitAtEnd()) : atCutoffEnd();
     // 角标显隐会改变周期条可用宽度, 高亮周期可能被挤出可视区
     if (wasHidden !== badge.hidden) syncPeriodBar(activePane());
   }
@@ -836,6 +1488,7 @@
   /* ============================================================ 回放 */
 
   function step(delta) {
+    if (isExplicitMode()) { explicitStep(delta); return; }
     stopPlay();
     var d = driverPane();
     if (!d || !d.bars.length) return;
@@ -846,6 +1499,7 @@
 
   function setCursor(idx, opts) {
     opts = opts || {};
+    if (isExplicitMode()) { explicitSetCutFromSlider(idx); return; }
     var d = driverPane();
     if (!d || !d.bars.length) return;
     idx = Math.max(0, Math.min(d.bars.length - 1, idx));
@@ -856,11 +1510,22 @@
 
   function gotoStart() {
     stopPlay();
+    if (isExplicitMode()) {
+      var b = explicitBounds();
+      if (b.minCut) applyExplicitCut(b.minCut, { reveal: false });
+      return;
+    }
     setCutoff(state.startTime || defaultStartTime());
   }
 
   function gotoEnd() {
     stopPlay();
+    if (isExplicitMode()) {
+      state.replayActive = false;
+      state.replayCut = 0;
+      refreshExplicitPanes({ focus: false });
+      return;
+    }
     var d = driverPane();
     if (!d || !d.bars.length) return;
     setCursor(d.bars.length - 1);
@@ -889,6 +1554,12 @@
     if (!state.playing) return;
     state.timer = window.setTimeout(function () {
       if (!state.playing) return;
+      if (isExplicitMode()) {
+        if (explicitAtEnd()) { stopPlay(); return; }
+        explicitStep(1, true);
+        if (state.playing) scheduleTick();
+        return;
+      }
       var d = driverPane();
       if (!d || !d.bars.length || d.cursor >= d.bars.length - 1) { stopPlay(); return; }
       setCutoff(d.bars[d.cursor + 1].time);
@@ -897,6 +1568,40 @@
   }
 
   function updateStatus() {
+    if (isExplicitMode()) {
+      var R = state.playResolution;
+      var step = R * 60;
+      var bounds = explicitBounds();
+      var slider = $('cursorSlider');
+      if (!state.replayActive) {
+        var ap = activePane();
+        var lb = ap ? visibleBar(ap) : null;
+        var count0 = bounds.maxCut > bounds.minCut
+          ? Math.ceil((bounds.maxCut - bounds.minCut) / step) + 1 : 1;
+        $('barPos').textContent = '最新';
+        $('barTime').textContent = lb ? fmtTime(lb.time) : '—';
+        slider.max = Math.max(0, count0 - 1);
+        slider.value = Math.max(0, count0 - 1);
+        slider.style.setProperty('--fill', '100%');
+        $('btnPlay').disabled = true;
+        return;
+      }
+      var active = window.ReplayEngine.activeStepTime(state.replayCut, R);
+      var count = bounds.maxCut > bounds.minCut
+        ? Math.ceil((bounds.maxCut - bounds.minCut) / step) + 1 : 1;
+      var idx = bounds.step ? Math.floor((state.replayCut - bounds.minCut) / step) : 0;
+      if (bounds.maxCut && state.replayCut >= bounds.maxCut) idx = count - 1;
+      if (idx < 0) idx = 0;
+      if (idx >= count) idx = count - 1;
+      $('barPos').textContent = fmtInt(idx + 1) + ' / ' + fmtInt(count) + ' 步';
+      $('barTime').textContent = fmtTime(active);
+      slider.max = Math.max(0, count - 1);
+      slider.value = idx;
+      var pct = count > 1 ? (idx / (count - 1)) * 100 : 100;
+      slider.style.setProperty('--fill', pct.toFixed(2) + '%');
+      $('btnPlay').disabled = explicitAtEnd();
+      return;
+    }
     var d = driverPane();
     if (!d || !d.bars.length) return;
     var total = d.bars.length;
@@ -1221,7 +1926,9 @@
     n = parseInt(n, 10);
     if (!(n >= 1 && n <= 4)) return;
     if (state.layout === n && state.panes.length === n) return;
-    var keepT = cutoffTime();          // 先记住当前时间, 新窗格加载后再对齐
+    var keepCursor = state.cursorTime || cutoffTime();   // 先记住当前游标时间点, 新窗格加载后再对齐
+    var keepAutoCut = state.autoCut;
+    var wasAtEnd = atLatestCursor();
     state.layout = n;
     if (!layoutDef(n, state.variants[n])) state.variants[n] = layoutsFor(n)[0].id;
     if (n === 2) state.splitDir = state.variants[2] === 'cols' ? 'row' : 'col';
@@ -1250,7 +1957,20 @@
     });
 
     chain.then(function () {
-      if (keepT) setCutoff(keepT);
+      if (isExplicitMode()) {
+        refreshExplicitPanes({ focus: false });
+        renderTradePanel();
+        setActivePanels();
+        updateStatus();
+        return;
+      }
+      if (wasAtEnd) {
+        var d = driverPane();
+        if (d && d.bars.length) setCutoff(d.bars[d.bars.length - 1].time);
+      } else if (keepCursor) {
+        applyCursorTime(keepCursor);
+        if (keepAutoCut) state.autoCut = keepAutoCut;
+      }
       renderTradePanel();
       setActivePanels();
       updateStatus();
@@ -1351,12 +2071,37 @@
       var period = sym.periods.some(function (p) { return p.period === saved.period; })
         ? saved.period : pickDefaultPeriod(sym);
 
+      if (isExplicitMode() && !resolutionAvailable(state.playResolution)) {
+        hint('当前品种缺少该分辨率所需的基础数据，已切回跟随图表');
+        state.playResolution = 'auto';
+        savePlayResolution();
+      }
+      var ready = Promise.resolve();
+      if (isExplicitMode()) {
+        ready = ensureBaseBars().catch(function (e) {
+          hint('基础数据加载失败，已切回跟随图表: ' + e.message);
+          state.playResolution = 'auto';
+          state.replayActive = false;
+          state.replayCut = 0;
+          savePlayResolution();
+        });
+      }
+      syncResolutionSelect();
       buildPeriodBar();
       var pane = createPane(0);
       state.panes.push(pane);
       applySplit();                    // 初始窗格也要按当前版式摆进 grid
-      paneLoad(pane, period, { restore: true }).then(function () {
-        restorePosition();
+      ready.then(function () {
+        return paneLoad(pane, period, { restore: true });
+      }).then(function () {
+        if (isExplicitMode()) {
+          restoreExplicitPosition();
+          refreshExplicitPanes({ focus: false });
+        } else {
+          restorePosition();
+          if (!state.cursorTime) state.cursorTime = cutoffTime();
+        }
+        syncResolutionSelect();
         updateStatus();
         setActivePanels();
         syncPeriodBar(pane);
@@ -1370,14 +2115,46 @@
     if (levelCtx) flushLevelPanelForPane(levelCtx.pane);
     closeReasonDialog();
     clearEntryDraft();
+    state.cursorTime = 0;
+    state.autoCut = 0;
+    if (isExplicitMode() && !resolutionAvailable(state.playResolution)) {
+      hint('当前品种缺少该分辨率所需的基础数据，已切回跟随图表');
+      state.playResolution = 'auto';
+      savePlayResolution();
+    }
+    if (isExplicitMode()) {
+      state.replayActive = false;
+      state.replayCut = 0;
+    }
+    syncResolutionSelect();
     buildPeriodBar();
-    var chain = Promise.resolve();
-    state.panes.forEach(function (p) {
-      chain = chain.then(function () { return paneLoad(p, p.period, { restore: p.index === 0 }); });
+    var ready = Promise.resolve();
+    if (isExplicitMode()) {
+      ready = ensureBaseBars().catch(function (e) {
+        hint('基础数据加载失败，已切回跟随图表: ' + e.message);
+        state.playResolution = 'auto';
+        state.replayActive = false;
+        state.replayCut = 0;
+        savePlayResolution();
+        syncResolutionSelect();
+      });
+    }
+    var chain = ready.then(function () {
+      var build = Promise.resolve();
+      state.panes.forEach(function (p) {
+        build = build.then(function () { return paneLoad(p, p.period, { restore: p.index === 0 }); });
+      });
+      return build;
     });
     chain.then(function () {
-      restorePosition();     // 主窗格回到该品种周期自己的记忆点
-      syncPanes();
+      if (isExplicitMode()) {
+        restoreExplicitPosition();
+        refreshExplicitPanes({ focus: false });
+      } else {
+        restorePosition();     // 主窗格回到该品种周期自己的记忆点
+        syncPanes();
+        if (!state.cursorTime) state.cursorTime = cutoffTime();
+      }
       updateStatus();
       renderTradePanel();
       syncPeriodBar(activePane());
@@ -1748,6 +2525,101 @@
   var levelCtx = null;        // { pane, id }: 正在编辑的持仓止盈/止损
   var closeReasonCtx = null;  // { pane, mode: 'one'|'all', id }: 正在填写理由的平仓操作
   var LEVEL_LABEL = { sl: '止损', tp: '止盈' };
+  var BUILTIN_TAGS = ['趋势回踩', '突破', '反转', '区间', '消息', '追单'];
+  var CUSTOM_TAGS_KEY = 'kline-replay:tags-custom';
+  var TAG_MAX_CUSTOM = 12;
+  var TAG_MAX_LEN = 20;
+  var entryTagSel = [];
+
+  function cleanTagName(v) {
+    var s = v == null ? '' : String(v).replace(/\s+/g, ' ').trim();
+    if (s.length > TAG_MAX_LEN) s = s.slice(0, TAG_MAX_LEN);
+    return s;
+  }
+
+  function readCustomTags() {
+    var raw = null;
+    try { raw = JSON.parse(localStorage.getItem(CUSTOM_TAGS_KEY) || '[]'); } catch (e) { raw = []; }
+    if (!Array.isArray(raw)) return [];
+    var out = [], seen = Object.create(null);
+    BUILTIN_TAGS.forEach(function (t) { seen[t] = true; });
+    for (var i = 0; i < raw.length && out.length < TAG_MAX_CUSTOM; i++) {
+      var s = cleanTagName(raw[i]);
+      if (!s || seen[s]) continue;
+      seen[s] = true;
+      out.push(s);
+    }
+    return out;
+  }
+
+  function writeCustomTags(list) {
+    try { localStorage.setItem(CUSTOM_TAGS_KEY, JSON.stringify(list)); } catch (e) { }
+  }
+
+  function allEntryTags() {
+    return BUILTIN_TAGS.concat(readCustomTags());
+  }
+
+  function resetEntryTags() {
+    entryTagSel = [];
+    var row = $('tagAddRow');
+    var input = $('newTagInput');
+    if (row) row.hidden = true;
+    if (input) input.value = '';
+    syncEntryTags();
+  }
+
+  function syncEntryTags() {
+    var list = $('entryTagList');
+    if (!list) return;
+    var custom = readCustomTags();
+    var customMap = Object.create(null);
+    custom.forEach(function (t) { customMap[t] = true; });
+    var tags = BUILTIN_TAGS.concat(custom);
+    list.innerHTML = tags.map(function (tag) {
+      var on = entryTagSel.indexOf(tag) >= 0;
+      return '<span class="tag-chip-wrap">' +
+        '<button type="button" class="tag-chip' + (on ? ' on' : '') + '" data-tag="' + esc(tag) +
+        '" aria-pressed="' + (on ? 'true' : 'false') + '">' + esc(tag) + '</button>' +
+        (customMap[tag] ? '<button type="button" class="tag-del" data-tag-del="' + esc(tag) +
+          '" title="删除标签" aria-label="删除标签 ' + esc(tag) + '">×</button>' : '') +
+        '</span>';
+    }).join('');
+  }
+
+  function toggleEntryTag(tag) {
+    var i = entryTagSel.indexOf(tag);
+    if (i >= 0) entryTagSel.splice(i, 1);
+    else entryTagSel.push(tag);
+    syncEntryTags();
+  }
+
+  function addCustomTagFromInput() {
+    var input = $('newTagInput');
+    if (!input) return;
+    var name = cleanTagName(input.value);
+    if (!name) { try { input.focus(); } catch (e) { } return; }
+    if (BUILTIN_TAGS.indexOf(name) >= 0) {
+      if (entryTagSel.indexOf(name) < 0) entryTagSel.push(name);
+      input.value = '';
+      $('tagAddRow').hidden = true;
+      syncEntryTags();
+      return;
+    }
+    var custom = readCustomTags();
+    if (custom.indexOf(name) < 0) {
+      if (custom.length >= TAG_MAX_CUSTOM) {
+        hint('自定义标签最多 ' + TAG_MAX_CUSTOM + ' 个');
+        return;
+      }
+      custom.push(name);
+      writeCustomTags(custom);
+    }
+    if (entryTagSel.indexOf(name) < 0) entryTagSel.push(name);
+    input.value = '';
+    $('tagAddRow').hidden = true;
+    syncEntryTags();
+  }
 
   /** 理由输入框的通用清洗: 去首尾空白、折叠空白、限制 500 字 */
   function reasonText(el) {
@@ -1776,6 +2648,7 @@
       if (n) { n.value = ''; clearNeed(n); }
     });
     clearNeed($('entryReason'));
+    resetEntryTags();
   }
 
   function setTradePanelOpen(on, focusReason) {
@@ -1795,16 +2668,17 @@
     if (!b) return '';
     var posSig = b.positions.map(function (p) {
       return [p.id, p.lots, p.sl, p.slLots, p.tp, p.tpLots,
-        p.entryReason || '', p.slReason || '', p.tpReason || ''];
+        p.initialSl, p.entryReason || '', p.slReason || '', p.tpReason || '',
+        (p.tags || []).join('|')];
     });
     var orderSig = b.orders.map(function (o) {
-      return [o.id, o.oco ? 1 : 0, o.ocoLegacy ? 'L' : '', o.entryReason || ''];
+      return [o.id, o.oco ? 1 : 0, o.ocoLegacy ? 'L' : '', o.entryReason || '', (o.tags || []).join('|')];
     });
     var last = b.trades.length ? b.trades[b.trades.length - 1] : null;
     // 用 JSON 组合, 避免理由里含分隔符时签名碰撞
     return JSON.stringify([
       b.activePosId || '-', posSig, orderSig, b.trades.length,
-      last ? last.id : '', last ? (last.exitReason || '') : ''
+      last ? last.id : '', last ? (last.exitReason || '') : '', last ? (last.tags || []).join('|') : ''
     ]);
   }
 
@@ -1835,6 +2709,7 @@
   }
 
   function loadTrades(pane) {
+    if (statsCtx && statsCtx.pane === pane) closeStatsDialog();
     cancelTradeSave(pane);
     var raw = null;
     try { raw = localStorage.getItem(tradeKey(pane)); } catch (e) { }
@@ -1858,8 +2733,21 @@
     if (posSaveTimer) clearTimeout(posSaveTimer);
     posSaveTimer = setTimeout(function () {
       try {
+        if (isExplicitMode()) {
+          var activeT = state.replayActive
+            ? window.ReplayEngine.activeStepTime(state.replayCut, state.playResolution) : 0;
+          localStorage.setItem(posKey(), JSON.stringify({
+            cursor: activeT,
+            cut: state.replayCut,
+            replay: state.replayActive,
+            start: state.startTime || defaultStartTime(),
+            savedAt: Math.floor(Date.now() / 1000)
+          }));
+          return;
+        }
+        var cur = state.cursorTime || cutoffTime();
         localStorage.setItem(posKey(), JSON.stringify({
-          cursor: cutoffTime(),
+          cursor: cur,
           start: state.startTime || defaultStartTime(),
           savedAt: Math.floor(Date.now() / 1000)
         }));
@@ -1883,13 +2771,16 @@
 
     var d = driverPane();
     if (!d || !d.bars.length) return false;
-    var idx = lastIndexAtOrBefore(d.bars, data.cursor);
-    if (idx < 0) idx = nearestIndex(d, data.cursor);
+    var savedCursor = Number(data.cursor);
+    if (!isFinite(savedCursor) || savedCursor <= 0) return false;
+    var idx = lastIndexAtOrBefore(d.bars, savedCursor);
+    if (idx < 0) idx = nearestIndex(d, savedCursor);
     if (idx < 0 || idx >= d.bars.length) return false;
     if (idx >= d.bars.length - 1) return false;      // 上次就在最新一根
 
     state.startTime = data.start || defaultStartTime();
-    setCutoff(d.bars[idx].time);
+    state.autoCut = d.bars[idx].time + d.period * 60;
+    applyCursorTime(savedCursor);
     hint('已回到上次的播放位置 · ' + fmtTime(d.bars[idx].time));
     return true;
   }
@@ -2020,15 +2911,17 @@
       // 不要把理由和数值拼成带分隔符的字符串: 理由是自由文本, 会撞签名
       parts.push([p.id, p.no, p.dir, p.lots, p.entryPrice, p.entryTime,
         p.sl, p.slLots, p.tp, p.tpLots,
-        p.entryReason || '', p.slReason || '', p.tpReason || '']);
+        p.initialSl, p.entryReason || '', p.slReason || '', p.tpReason || '',
+        (p.tags || []).join('|')]);
     });
     parts.push('|');
     book.orders.forEach(function (o) {
-      parts.push([o.id, o.type, o.price, o.lots, o.oco ? 1 : 0, o.entryReason || '']);
+      parts.push([o.id, o.type, o.price, o.lots, o.oco ? 1 : 0, o.entryReason || '', (o.tags || []).join('|')]);
     });
     parts.push('|' + book.trades.length + ':' +
       (book.trades.length ? book.trades[book.trades.length - 1].id : '') + ':' +
-      (book.trades.length ? (book.trades[book.trades.length - 1].exitReason || '') : ''));
+      (book.trades.length ? (book.trades[book.trades.length - 1].exitReason || '') : '') + ':' +
+      (book.trades.length ? (book.trades[book.trades.length - 1].tags || []).join('|') : ''));
     // 理由是自由文本, 可能包含分隔符; 用 JSON 组合避免签名碰撞导致面板不重建
     return JSON.stringify(parts);
   }
@@ -2068,6 +2961,12 @@
       '</div>';
   }
 
+  function tagMiniHtml(tags) {
+    var arr = Array.isArray(tags) ? tags : [];
+    if (!arr.length) return '';
+    return arr.map(function (t) { return '<span class="tag-mini">' + esc(t) + '</span>'; }).join('');
+  }
+
   function renderTradePanel() {
     var pane = activePane();
     if (!pane || !pane.book) return;
@@ -2077,7 +2976,7 @@
     var active = book.activePosition();
     if (levelCtx && levelCtx.pane === pane) syncLevelPanel();
 
-    var bar = pane.bars[pane.cursor];
+    var bar = visibleBar(pane);
     $('btnBuy').disabled = !bar;
     $('btnSell').disabled = !bar;
     $('tpEntryPrice').textContent = bar ? bar.close.toFixed(dg) : '';
@@ -2119,6 +3018,8 @@
             '<div class="pos-row"><span class="k">开仓</span><span class="v">' + p.entryPrice.toFixed(dg) +
               ' · ' + fmtTime(p.entryTime).slice(5) + '</span></div>' +
             posReasonRow('入场理由', p.entryReason, false) +
+            (p.tags && p.tags.length ? '<div class="pos-row pos-tags"><span class="k">标签</span>' +
+              '<span class="v">' + tagMiniHtml(p.tags) + '</span></div>' : '') +
             '<div class="pos-row pos-levels" title="点击设置止损价格和手数">' +
               '<span class="k">止损 SL</span>' +
               '<span class="v"><span class="sl">' + slTxt + '</span></span>' +
@@ -2175,13 +3076,17 @@
         book.orders.map(function (o) {
           var isBuy = (o.type === 'buy_limit' || o.type === 'buy_stop');
           var why = String(o.entryReason || '');
-          return '<div class="order-item" title="入场理由：' + esc(why || '未填写') + '">' +
+          var orderTags = Array.isArray(o.tags) ? o.tags : [];
+          var orderTitle = '入场理由：' + (why || '未填写') +
+            (orderTags.length ? ' · 标签：' + orderTags.join(' / ') : '');
+          return '<div class="order-item" title="' + esc(orderTitle) + '">' +
             '<div class="order-main">' +
             '<span class="' + (isBuy ? 'type-buy' : 'type-sell') + '">' + ORDER_LABELS[o.type] + '</span>' +
             '<span class="px">' + o.price.toFixed(dg) + ' · ' + o.lots + '手' + (o.oco ? ' · OCO' : '') + '</span>' +
             '<button class="cancel" data-id="' + o.id + '" title="取消">×</button>' +
             '</div>' +
             '<div class="order-why' + (why ? '' : ' empty') + '">理由：' + esc(why || '未填写') + '</div>' +
+            (orderTags.length ? '<div class="order-tags">' + tagMiniHtml(orderTags) + '</div>' : '') +
             '</div>';
         }).join('') +
         '</div>';
@@ -2195,23 +3100,39 @@
       ordersBox.innerHTML = '';
     }
 
-    var s = book.stats();
+    // 紧凑统计只依赖已平仓记录; 回放每步重绘面板时复用缓存, 不重复计算全部进阶指标
+    var compactSum = 0;
+    for (var ti = 0; ti < book.trades.length; ti++) compactSum += Number(book.trades[ti].pnl) || 0;
+    var compactLast = book.trades.length ? book.trades[book.trades.length - 1] : null;
+    var compactSig = book.trades.length + ':' + compactSum + ':' +
+      (compactLast ? compactLast.id + ':' + compactLast.exitTime : '');
+    var s;
+    if (pane._compactStats && pane._compactStats.sig === compactSig) {
+      s = pane._compactStats.data;
+    } else {
+      s = book.stats();
+      pane._compactStats = { sig: compactSig, data: s };
+    }
     var statsBox = $('statsBlock');
     statsBox.title = '分批止盈/止损每触发一次按一条平仓成交统计';
+    var openStatsBtn = '<button class="tp-link" id="btnOpenStats" type="button" title="查看完整回测统计">详细统计</button>';
     if (s.count) {
-      var pf = s.profitFactor === Infinity ? '∞' : s.profitFactor.toFixed(2);
       statsBox.innerHTML =
-        '<div class="tp-label">统计 <em>' + s.count + ' 笔</em></div>' +
+        '<div class="tp-label"><span>统计 <em>' + s.count + ' 笔</em></span>' + openStatsBtn + '</div>' +
         '<div class="stat-grid">' +
           statItem('总盈亏', money(s.total), s.total >= 0 ? 'up' : 'down') +
           statItem('胜率', s.winRate.toFixed(1) + '%', '') +
-          statItem('盈亏比', pf, '') +
+          statItem('盈亏比', fmtRatio(s.payoffRatio), '') +
+          statItem('利润因子', fmtRatio(s.profitFactor), '') +
           statItem('均笔', money(s.avg), s.avg >= 0 ? 'up' : 'down') +
-          statItem('最大回撤', '-' + s.maxDD.toFixed(2), s.maxDD > 0 ? 'down' : '') +
+          statItem('最大回撤', (s.maxDD > 0 ? '-' : '') + s.maxDD.toFixed(2), s.maxDD > 0 ? 'down' : '') +
           statItem('最好/最差', money(s.best) + ' / ' + money(s.worst), '') +
+          statItem('最长连赢/连亏', s.maxWinStreak + ' / ' + s.maxLossStreak, '') +
         '</div>';
     } else {
-      statsBox.innerHTML = '<div class="tp-label">统计</div><div class="tp-empty">还没有平仓记录</div>';
+      statsBox.innerHTML =
+        '<div class="tp-label"><span>统计</span>' + openStatsBtn + '</div>' +
+        '<div class="tp-empty">还没有平仓记录</div>';
     }
 
     $('tradeCount').textContent = s.count ? s.count + ' 笔' : '';
@@ -2224,9 +3145,11 @@
         var entryWhy = String(t.entryReason || '');
         // 旧成交没有 exitReason 时不要拿原因（手动平仓/止损）冒充理由，保持与 CSV 一致
         var exitWhy = String(t.exitReason || '');
+        var tradeTags = Array.isArray(t.tags) ? t.tags : [];
         var title = '入场理由：' + (entryWhy || '未填写') +
           ' · 平仓理由：' + (exitWhy || '未填写') +
-          ' · 平仓原因：' + (t.reason || '—');
+          ' · 平仓原因：' + (t.reason || '—') +
+          (tradeTags.length ? ' · 标签：' + tradeTags.join(' / ') : '');
         return '<div class="trade-item" data-id="' + t.id + '" title="' + esc(title) + '">' +
           '<div class="trade-main">' +
           '<span class="dir ' + (isLong ? 'long' : 'short') + '">' + (isLong ? '多' : '空') + ' ' + t.lots + '</span>' +
@@ -2234,6 +3157,7 @@
           '<span class="pnl ' + (t.pnl >= 0 ? 'up' : 'down') + '">' + money(t.pnl) + '</span>' +
           '</div>' +
           '<div class="trade-why' + (exitWhy ? '' : ' empty') + '">平：' + esc(exitWhy || '未填写') + '</div>' +
+          (tradeTags.length ? '<div class="trade-tags">' + tagMiniHtml(tradeTags) + '</div>' : '') +
           '</div>';
       }).join('');
     }
@@ -2243,10 +3167,757 @@
     return '<div class="stat-item"><span class="k">' + k + '</span><span class="v ' + cls + '">' + v + '</span></div>';
   }
 
+  /* ============================================================ 回测统计弹窗 */
+
+  var STATS_CAPITAL_KEY = 'kline-replay:stats-capital';
+  var STATS_CAPITAL_DEFAULT = 10000;
+  var statsCtx = null;                              // { pane, tab, chartMode, cacheKey, cache }
+  var statsCapital = readStatsCapital();
+  var statsFocusEl = null;
+
+  function readStatsCapital() {
+    var v = null;
+    try { v = parseFloat(localStorage.getItem(STATS_CAPITAL_KEY)); } catch (e) { }
+    return isFinite(v) && v > 0 ? v : STATS_CAPITAL_DEFAULT;
+  }
+
+  function fmtRatio(v) {
+    if (v === Infinity) return '∞';
+    if (v == null || !isFinite(v)) return '—';
+    return v.toFixed(2);
+  }
+
+  function fmtPct(v) {
+    if (v == null || !isFinite(v)) return '—';
+    return v.toFixed(1) + '%';
+  }
+
+  function pnlClass(v) {
+    return v > 0 ? 'up' : (v < 0 ? 'down' : '');
+  }
+
+  function fmtDuration(sec) {
+    var n = Math.max(0, Number(sec) || 0);
+    if (n < 60) return Math.round(n) + ' 秒';
+    if (n < 3600) {
+      var m = Math.floor(n / 60);
+      var s = Math.floor(n % 60);
+      return m + ' 分' + (s ? ' ' + s + ' 秒' : '');
+    }
+    if (n < 86400) {
+      var h = Math.floor(n / 3600);
+      var mm = Math.floor((n % 3600) / 60);
+      return h + ' 小时' + (mm ? ' ' + mm + ' 分' : '');
+    }
+    var d = Math.floor(n / 86400);
+    var hh = Math.floor((n % 86400) / 3600);
+    var dm = Math.floor((n % 3600) / 60);
+    return d + ' 天' + (hh ? ' ' + hh + ' 小时' : '') + (dm ? ' ' + dm + ' 分' : '');
+  }
+
+  function fmtNum(v, digits) {
+    digits = digits == null ? 2 : digits;
+    if (v === Infinity) return '∞';
+    if (v == null || !isFinite(v)) return '—';
+    return Number(v).toFixed(digits);
+  }
+
+  function fmtR(v) {
+    if (v === Infinity) return '∞';
+    if (v == null || !isFinite(v)) return '—';
+    return (v > 0 ? '+' : '') + Number(v).toFixed(2) + 'R';
+  }
+
+  function fmtPValue(v) {
+    if (v == null || !isFinite(v)) return '—';
+    if (v < 0.001) return '<0.001';
+    return v.toFixed(3);
+  }
+
+  function fmtKelly(v) {
+    if (v === Infinity) return '∞';
+    if (v == null || !isFinite(v)) return '—';
+    return (v * 100).toFixed(1) + '%';
+  }
+
+  function statsKv(k, v, cls, tip) {
+    return '<div class="st-kv"' + (tip ? ' title="' + esc(tip) + '"' : '') + '><span class="st-k">' + k + '</span>' +
+      '<span class="st-v' + (cls ? ' ' + cls : '') + '">' + v + '</span></div>';
+  }
+
+  function statsCard(title, inner) {
+    return '<section class="st-card"><div class="st-card-title">' + title + '</div>' + inner + '</section>';
+  }
+
+  function statsSummaryCard(k, v, cls, sub) {
+    return '<div class="st-sum-card"><span class="st-sum-k">' + k + '</span>' +
+      '<span class="st-sum-v' + (cls ? ' ' + cls : '') + '">' + v + '</span>' +
+      (sub ? '<span class="st-sum-sub">' + sub + '</span>' : '') + '</div>';
+  }
+
+  function statsBarsHtml(buckets, cls) {
+    var max = 1;
+    (buckets || []).forEach(function (b) { if (b.count > max) max = b.count; });
+    return '<div class="st-bars' + (cls ? ' ' + cls : '') + '">' +
+      (buckets || []).map(function (b) {
+        var w = Math.round(b.count / max * 100);
+        return '<div class="st-bar-row" data-bucket="' + esc(b.id || b.label) + '">' +
+          '<span class="st-bar-label">' + esc(b.label) + '</span>' +
+          '<span class="st-bar-track"><span class="st-bar-fill" style="width:' + w + '%"></span></span>' +
+          '<span class="st-bar-num">' + b.count + '</span></div>';
+      }).join('') + '</div>';
+  }
+
+  function stTable(headers, rows) {
+    return '<div class="st-table-wrap"><table class="st-table"><thead><tr>' +
+      headers.map(function (h) { return '<th>' + h + '</th>'; }).join('') +
+      '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
+  }
+
+  function statsSummaryRow(label, g, bold) {
+    return '<tr><td class="' + (bold ? 'st-dir' : 'st-dir') + '">' + label + '</td>' +
+      '<td>' + g.count + '</td>' +
+      '<td>' + (g.count ? g.winRate.toFixed(1) + '%' : '—') + '</td>' +
+      '<td class="' + pnlClass(g.total) + '">' + (g.count ? money(g.total) : '0.00') + '</td>' +
+      '<td>' + (g.count ? money(g.avg) : '—') + '</td>' +
+      '<td>' + fmtRatio(g.payoffRatio) + '</td>' +
+      '<td>' + fmtRatio(g.profitFactor) + '</td>' +
+      '<td>' + (g.r && g.r.count ? fmtR(g.r.avgR) : '—') + '</td></tr>';
+  }
+
+  function statsNoteHtml(s) {
+    return '<div class="stats-note" id="statsNote">' +
+      '<span>已平仓 <b>' + s.count + '</b> 笔（盈利 ' + s.wins + ' / 亏损 ' + s.losses +
+      ' / 保本 ' + s.breakEven + '）· 按平仓时间统计，分批止盈止损各算一笔</span>' +
+      (s.openCount ? '<span class="warn">另有 ' + s.openCount + ' 笔持仓的浮动盈亏未计入已实现指标</span>' : '') +
+      '<span class="muted">起始资金仅影响收益率与回撤百分比</span>' +
+      '</div>';
+  }
+
+  function statsWarningsHtml(s) {
+    var notes = [];
+    if (s.count > 0 && s.count < 30) notes.push('样本较少（' + s.count + ' 笔 < 30），进阶指标波动大，仅供参考');
+    if (s.count > 0 && s.r && s.r.coverage < 50) {
+      notes.push('带初始止损的成交仅占 ' + s.r.coverage.toFixed(0) + '%，R 口径覆盖不足');
+    }
+    return notes.length
+      ? '<div class="stats-warning" id="statsWarning">' + esc(notes.join(' · ')) + '</div>'
+      : '';
+  }
+
+  /** 曲线抽稀: 保留首尾, 均匀取样, 指标/tooltip 仍用完整数据 */
+  function statsSampleIndices(last, limit) {
+    if (last <= limit) {
+      var all = [];
+      for (var i = 0; i <= last; i++) all.push(i);
+      return all;
+    }
+    var out = [];
+    for (var k = 0; k <= limit; k++) {
+      var idx = Math.round(k * last / limit);
+      if (!out.length || out[out.length - 1] !== idx) out.push(idx);
+    }
+    if (out[out.length - 1] !== last) out.push(last);
+    return out;
+  }
+
+  function statsChartSeries(s, mode) {
+    if (mode === 'mtm' && s.mtm && s.mtm.curve && s.mtm.curve.length) {
+      var pts = [{ i: 0, time: null, pnl: 0, equity: 0, peak: 0, drawdown: 0, floating: 0, realized: 0, mtm: true }];
+      for (var i = 0; i < s.mtm.curve.length; i++) {
+        var p = s.mtm.curve[i];
+        var prev = i ? s.mtm.curve[i - 1] : null;
+        pts.push({
+          i: i + 1, time: p.time, equity: p.equity, peak: p.peak, drawdown: p.drawdown,
+          floating: p.floating, realized: p.realized,
+          pnl: prev ? p.equity - prev.equity : p.equity, mtm: true
+        });
+      }
+      return { points: pts, n: pts.length - 1, isMtm: true };
+    }
+    return { points: s.equity, n: s.count, isMtm: false };
+  }
+
+  function buildStatsChart(s, mode) {
+    var series = statsChartSeries(s, mode);
+    var N = series.n;
+    var isMtm = series.isMtm;
+    var W = 960, H = 300, L = 58, R = 18;
+    var x0 = L, x1 = W - R, usable = x1 - x0;
+    var eqTop = 18, eqBottom = 158, eqH = eqBottom - eqTop;
+    var ddTop = 188, ddBottom = 272, ddH = ddBottom - ddTop;
+    var pts = series.points;
+    var rawMin = 0, rawMax = 0, ddMax = 0;
+    for (var i = 0; i < pts.length; i++) {
+      if (pts[i].equity < rawMin) rawMin = pts[i].equity;
+      if (pts[i].equity > rawMax) rawMax = pts[i].equity;
+      if (pts[i].drawdown > ddMax) ddMax = pts[i].drawdown;
+    }
+    var eqMin = rawMin, eqMax = rawMax;
+    if (eqMax - eqMin < 1e-12) { eqMin = rawMin - 1; eqMax = rawMax + 1; }
+    var ddScale = ddMax > 0 ? ddMax : 1;
+    var xOf = function (idx) { return x0 + (N ? idx / N * usable : 0); };
+    var yEq = function (v) { return eqTop + (eqMax - v) / (eqMax - eqMin) * eqH; };
+    var yDd = function (v) { return ddTop + v / ddScale * ddH; };
+    var idxs = statsSampleIndices(N, 600);
+    var eqD = '', ddLine = '';
+    for (var k = 0; k < idxs.length; k++) {
+      var idx = idxs[k];
+      var p = pts[idx] || pts[pts.length - 1];
+      var px = xOf(idx).toFixed(2);
+      var cmd = k ? 'L' : 'M';
+      eqD += cmd + px + ' ' + yEq(p.equity).toFixed(2);
+      ddLine += cmd + px + ' ' + yDd(p.drawdown).toFixed(2);
+    }
+    var firstX = xOf(idxs[0]).toFixed(2);
+    var lastX = xOf(idxs[idxs.length - 1]).toFixed(2);
+    var ddD = 'M' + firstX + ' ' + ddTop.toFixed(2) + ddLine.replace(/^M/, 'L') +
+      'L' + lastX + ' ' + ddTop.toFixed(2) + 'Z';
+    var yZero = yEq(0).toFixed(2);
+    var yEqMax = yEq(rawMax).toFixed(2);
+    var yEqMin = yEq(rawMin).toFixed(2);
+
+    var svg = '<svg id="statsEquityChart" class="st-chart" viewBox="0 0 ' + W + ' ' + H + '" ' +
+      'preserveAspectRatio="xMidYMid meet" role="img" aria-label="累计盈亏与回撤曲线">' +
+      '<title>累计盈亏与回撤曲线</title>' +
+      '<line x1="' + x0 + '" y1="' + eqTop + '" x2="' + x1 + '" y2="' + eqTop + '" class="st-grid-line"/>' +
+      '<line x1="' + x0 + '" y1="' + eqBottom + '" x2="' + x1 + '" y2="' + eqBottom + '" class="st-grid-line"/>' +
+      (rawMin < 0 && rawMax > 0
+        ? '<line x1="' + x0 + '" y1="' + yZero + '" x2="' + x1 + '" y2="' + yZero + '" class="st-grid-line st-zero-line"/>'
+        : '') +
+      '<line x1="' + x0 + '" y1="' + ddTop + '" x2="' + x1 + '" y2="' + ddTop + '" class="st-grid-line"/>' +
+      '<line x1="' + x0 + '" y1="' + ddBottom + '" x2="' + x1 + '" y2="' + ddBottom + '" class="st-grid-line"/>' +
+      '<path id="statsEquityPath" class="st-eq-path" d="' + eqD + '"/>' +
+      '<path id="statsDrawdownPath" class="st-dd-path" d="' + ddD + '"/>' +
+      '<text x="' + (x0 - 8) + '" y="' + (+yEqMax + 4) + '" text-anchor="end" class="st-axis">' +
+        rawMax.toFixed(2) + '</text>' +
+      '<text x="' + (x0 - 8) + '" y="' + (+yEqMin + 4) + '" text-anchor="end" class="st-axis">' +
+        rawMin.toFixed(2) + '</text>' +
+      '<text x="' + (x0 - 8) + '" y="' + (+yZero + 4) + '" text-anchor="end" class="st-axis st-axis-zero">0</text>' +
+      '<text x="' + (x0 - 8) + '" y="' + ddBottom + '" text-anchor="end" class="st-axis">' +
+        (ddMax > 0 ? '-' + ddMax.toFixed(2) : '0') + '</text>' +
+      '<text x="' + (x0 + 6) + '" y="' + (eqTop + 12) + '" class="st-axis">' +
+        (isMtm ? '含浮盈权益' : '累计盈亏') + '</text>' +
+      '<text x="' + (x0 + 6) + '" y="' + (ddTop + 12) + '" class="st-axis">回撤</text>' +
+      (isMtm
+        ? '<text x="' + xOf(1) + '" y="' + (H - 8) + '" text-anchor="start" class="st-axis">' +
+            esc(fmtTime(pts[1].time).slice(5, 16)) + '</text>' +
+          '<text x="' + x1 + '" y="' + (H - 8) + '" text-anchor="end" class="st-axis">' +
+            esc(fmtTime(pts[N].time).slice(5, 16)) + '</text>'
+        : (N === 1
+          ? '<text x="' + x1 + '" y="' + (H - 8) + '" text-anchor="end" class="st-axis">#1</text>'
+          : '<text x="' + xOf(1) + '" y="' + (H - 8) + '" text-anchor="start" class="st-axis">#1</text>' +
+            '<text x="' + x1 + '" y="' + (H - 8) + '" text-anchor="end" class="st-axis">#' + N + '</text>')) +
+      '</svg>';
+
+    var modes = '<span class="st-chart-modes">' +
+      '<button type="button" id="statsChartModeRealized" class="st-mode' + (!isMtm ? ' active' : '') +
+        '" data-chart-mode="realized">已平仓</button>' +
+      '<button type="button" id="statsChartModeMtm" class="st-mode' + (isMtm ? ' active' : '') +
+        '" data-chart-mode="mtm"' + (s.mtm ? '' : ' disabled title="需要 K 线数据"') + '>含浮盈</button>' +
+      '</span>';
+    return '<section class="st-card st-chart-card">' +
+      '<div class="st-card-head">' +
+        '<span class="st-card-title">资金曲线与回撤</span>' +
+        modes +
+        '<span class="st-legend"><i class="st-leg-eq"></i>累计盈亏 <i class="st-leg-dd"></i>回撤</span>' +
+      '</div>' +
+      '<div class="st-chart-wrap" id="statsChartWrap">' + svg +
+        '<div class="st-tip" id="statsTip" hidden></div>' +
+      '</div>' +
+      '</section>';
+  }
+
+  function bindStatsChart(s, mode) {
+    var wrap = $('statsChartWrap');
+    var tip = $('statsTip');
+    if (!wrap || !tip || !s.count) return;
+    var series = statsChartSeries(s, mode);
+    var N = series.n;
+    if (!N) return;
+    wrap.addEventListener('mousemove', function (e) {
+      var rect = wrap.getBoundingClientRect();
+      if (!rect.width) return;
+      var x = (e.clientX - rect.left) / rect.width * 960;
+      var t = (x - 58) / (960 - 58 - 18);
+      if (t < 0) t = 0;
+      if (t > 1) t = 1;
+      var idx = Math.round(t * N);
+      if (idx < 1) idx = 1;
+      if (idx > N) idx = N;
+      var p = series.points[idx];
+      if (!p) return;
+      if (series.isMtm) {
+        tip.innerHTML = '#' + idx + ' · ' + esc(fmtTime(p.time)) +
+          '<br>权益 ' + money(p.equity) + ' · 浮盈 ' + money(p.floating) +
+          ' · 回撤 ' + (p.drawdown > 0 ? '-' : '') + p.drawdown.toFixed(2);
+      } else {
+        tip.innerHTML = '#' + p.i + ' · ' + esc(fmtTime(p.time)) +
+          '<br>本笔 ' + money(p.pnl) + ' · 累计 ' + money(p.equity) +
+          ' · 回撤 ' + (p.drawdown > 0 ? '-' : '') + p.drawdown.toFixed(2);
+      }
+      tip.hidden = false;
+      var left = e.clientX - rect.left + 12;
+      if (left + 196 > rect.width) left = Math.max(4, e.clientX - rect.left - 200);
+      tip.style.left = left + 'px';
+      tip.style.top = '8px';
+    });
+    wrap.addEventListener('mouseleave', function () { tip.hidden = true; });
+  }
+
+  function openStatsDialog() {
+    var pane = activePane();
+    if (!pane || !pane.book) return;
+    stopPlay();
+    closeLevelPanel();
+    closeReasonDialog();
+    hideMenu();
+    $('indicatorPanel').hidden = true;
+    $('drawPanel').hidden = true;
+    statsCtx = { pane: pane, tab: 'overview', chartMode: 'realized', cacheKey: '', cache: null };
+    statsFocusEl = document.activeElement && document.activeElement !== document.body
+      ? document.activeElement : $('btnOpenStats');
+    statsCapital = readStatsCapital();
+    $('statsCapital').value = String(statsCapital);
+    $('statsDialog').hidden = false;
+    renderStatsDialog();
+    var dlg = document.querySelector('#statsDialog .stats-dialog');
+    if (dlg) setTimeout(function () { try { dlg.focus(); } catch (e) { } }, 0);
+  }
+
+  function closeStatsDialog() {
+    var dialog = $('statsDialog');
+    if (!dialog || (!statsCtx && dialog.hidden)) return;
+    statsCtx = null;
+    dialog.hidden = true;
+    var tabs = $('statsTabs');
+    if (tabs) tabs.hidden = true;
+    var tip = $('statsTip');
+    if (tip) tip.hidden = true;
+    var focusEl = statsFocusEl;
+    statsFocusEl = null;
+    var target = focusEl && document.body.contains(focusEl) ? focusEl : $('btnOpenStats');
+    if (target && document.body.contains(target)) { try { target.focus(); } catch (e) { } }
+  }
+
+  function statsDirectionRow(name, g) {
+    return '<tr><td class="st-dir">' + name + '</td>' +
+      '<td>' + g.count + '</td>' +
+      '<td>' + (g.count ? g.winRate.toFixed(1) + '%' : '—') + '</td>' +
+      '<td class="' + pnlClass(g.total) + '">' + (g.count ? money(g.total) : '0.00') + '</td>' +
+      '<td>' + (g.count ? money(g.avg) : '—') + '</td>' +
+      '<td>' + fmtRatio(g.payoffRatio) + '</td></tr>';
+  }
+
+  /** 统计用 K 线基准: 已加载基础源且覆盖全部持仓/成交区间时统一使用基础源,
+      成交按 basisPeriod 换算; 基础源未覆盖(较早历史/无数据)时回退当前窗格原生 K 线 */
+  function statsContextForPane(pane) {
+    var bar = visibleBar(pane);
+    var base = baseBarsNow();
+    if (!base || !base.bars.length || !pane.book) {
+      return { bars: pane.bars, time: bar ? bar.time : null, base: false, basePeriod: null };
+    }
+    var t = 0;
+    if (state.replayActive && isExplicitMode()) t = lastRevealedBaseTime(state.replayCut);
+    else if (bar) t = lastRevealedBaseTime(bar.time + pane.period * 60);
+    var baseFirst = base.bars[0].time;
+    var baseLastEnd = base.bars[base.bars.length - 1].time + base.period * 60;
+    var recs = pane.book.trades.concat(pane.book.positions);
+    var covered = t > 0;
+    for (var i = 0; covered && i < recs.length; i++) {
+      var rec = recs[i];
+      var bp = rec.basisPeriod != null ? Number(rec.basisPeriod) : pane.period;
+      var et = Number(rec.entryTime);
+      var xt = rec.exitTime != null ? Number(rec.exitTime) : t;
+      if (bp > base.period) {
+        var shift = (bp - base.period) * 60;
+        et += shift;
+        if (rec.exitTime != null) xt += shift;
+      }
+      if (!isFinite(et) || !isFinite(xt) || et < baseFirst || xt > baseLastEnd) covered = false;
+    }
+    if (!covered) {
+      return { bars: pane.bars, time: bar ? bar.time : null, base: false, basePeriod: null };
+    }
+    return { bars: base.bars, time: t, base: true, basePeriod: base.period };
+  }
+
+  function statsDataKey(pane) {
+    var b = pane.book;
+    var sctx = statsContextForPane(pane);
+    var sumPnl = 0;
+    for (var i = 0; i < b.trades.length; i++) sumPnl += Number(b.trades[i].pnl) || 0;
+    var last = b.trades.length ? b.trades[b.trades.length - 1] : null;
+    var posParts = b.positions.map(function (p) {
+      return [p.id, p.no, p.dir, p.lots, p.entryTime, p.entryPrice, p.sl, p.initialSl,
+        (p.tags || []).join('|')];
+    });
+    var bar = visibleBar(pane);
+    var lastBar = pane.bars.length ? pane.bars[pane.bars.length - 1] : null;
+    return JSON.stringify([
+      b.trades.length, sumPnl,
+      last ? last.id : '', last ? last.exitTime : '', last ? (last.tags || []).join('|') : '',
+      posParts, pane.bars.length, lastBar ? lastBar.time : 0,
+      bar ? bar.time : null, bar ? bar.close : null,
+      sctx.base ? 1 : 0, sctx.bars.length, sctx.time,
+      state.playResolution, state.replayCut, statsCapital
+    ]);
+  }
+
+  function getStatsData(pane) {
+    var key = statsDataKey(pane);
+    if (statsCtx && statsCtx.cache && statsCtx.cacheKey === key) return statsCtx.cache;
+    var sctx = statsContextForPane(pane);
+    var s = pane.book.stats({
+      capital: statsCapital,
+      bars: sctx.bars,
+      cursorTime: sctx.time,
+      basePeriod: sctx.basePeriod || null,
+      defaultBasisPeriod: pane.period
+    });
+    var sim = window.TradeStats && TradeStats.simulate
+      ? TradeStats.simulate(pane.book.trades, { iterations: 500 })
+      : null;
+    statsCtx.cacheKey = key;
+    statsCtx.cache = { s: s, sim: sim };
+    return statsCtx.cache;
+  }
+
+  function syncStatsTabs(s) {
+    var tabs = $('statsTabs');
+    if (!tabs) return;
+    tabs.hidden = !s.count;
+    var btns = tabs.querySelectorAll('button[data-stab]');
+    for (var i = 0; i < btns.length; i++) {
+      var on = btns[i].getAttribute('data-stab') === statsCtx.tab;
+      btns[i].classList.toggle('active', on);
+      btns[i].setAttribute('aria-selected', on ? 'true' : 'false');
+    }
+  }
+
+  function buildOverviewHtml(s) {
+    var ddText = (s.maxDD > 0 ? '-' : '') + s.maxDD.toFixed(2) +
+      (s.maxDDPct != null ? ' (' + s.maxDDPct.toFixed(1) + '%)' : '');
+    var avgLossText = s.losses ? '-' + s.avgLoss.toFixed(2) : '—';
+    var html = '<div class="st-summary" id="statsSummary">' +
+      statsSummaryCard('净盈亏', money(s.total), pnlClass(s.total), '均笔 ' + money(s.avg)) +
+      statsSummaryCard('收益率', fmtPct(s.returnPct), pnlClass(s.returnPct), '起始资金 ' + statsCapital) +
+      statsSummaryCard('胜率', s.winRate.toFixed(1) + '%', '', s.wins + ' 盈 / ' + s.losses + ' 亏 / ' + s.breakEven + ' 保本') +
+      statsSummaryCard('盈亏比', fmtRatio(s.payoffRatio), '',
+        '均盈 ' + (s.wins ? money(s.avgWin) : '—') + ' / 均亏 ' + avgLossText) +
+      statsSummaryCard('利润因子', fmtRatio(s.profitFactor), '',
+        '毛利 ' + s.grossProfit.toFixed(2) + ' / 毛损 ' + s.grossLoss.toFixed(2)) +
+      statsSummaryCard('最大回撤', ddText, s.maxDD > 0 ? 'down' : '',
+        '收益回撤比 ' + fmtRatio(s.recoveryFactor)) +
+      '</div>';
+
+    html += buildStatsChart(s, statsCtx.chartMode);
+
+    var profitKv = [
+      statsKv('总盈亏', money(s.total), pnlClass(s.total)),
+      statsKv('毛利', '+' + s.grossProfit.toFixed(2), s.grossProfit > 0 ? 'up' : ''),
+      statsKv('毛损', s.grossLoss > 0 ? '-' + s.grossLoss.toFixed(2) : '0.00', s.grossLoss > 0 ? 'down' : ''),
+      statsKv('均笔盈亏', money(s.avg), pnlClass(s.avg)),
+      statsKv('平均盈利', s.wins ? money(s.avgWin) : '—', s.wins ? 'up' : ''),
+      statsKv('平均亏损', s.losses ? '-' + s.avgLoss.toFixed(2) : '—', s.losses ? 'down' : ''),
+      statsKv('最大单笔盈利', s.wins ? money(s.best) : '—', s.wins ? 'up' : ''),
+      statsKv('最大单笔亏损', s.losses ? money(s.worst) : '—', s.losses ? 'down' : ''),
+      statsKv('单笔盈亏标准差', s.stdDev.toFixed(2), ''),
+      statsKv('收益回撤比', fmtRatio(s.recoveryFactor), '')
+    ].join('');
+
+    var cur = s.currentStreak;
+    var curText = cur.type === 'win' ? '连赢 ' + cur.count + ' 笔'
+      : (cur.type === 'loss' ? '连亏 ' + cur.count + ' 笔' : '—');
+    var riskKv = [
+      statsKv('最大回撤', (s.maxDD > 0 ? '-' : '') + s.maxDD.toFixed(2), s.maxDD > 0 ? 'down' : ''),
+      statsKv('最大回撤 %', fmtPct(s.maxDDPct), s.maxDDPct != null && s.maxDDPct > 0 ? 'down' : ''),
+      statsKv('最长连赢', s.maxWinStreak + ' 笔', ''),
+      statsKv('最长连亏', s.maxLossStreak + ' 笔', ''),
+      statsKv('最大连续盈利', money(s.maxWinStreakAmount), s.maxWinStreakAmount > 0 ? 'up' : ''),
+      statsKv('最大连续亏损', s.maxLossStreakAmount > 0 ? '-' + s.maxLossStreakAmount.toFixed(2) : '0.00',
+        s.maxLossStreakAmount > 0 ? 'down' : ''),
+      statsKv('当前连续', curText, cur.type === 'win' ? 'up' : (cur.type === 'loss' ? 'down' : '')),
+      statsKv('平均持仓', fmtDuration(s.avgDurationSec), ''),
+      statsKv('最长持仓', fmtDuration(s.maxDurationSec), '')
+    ].join('');
+
+    var dirTable = '<div class="st-table-wrap"><table class="st-table">' +
+      '<thead><tr><th>方向</th><th>笔数</th><th>胜率</th><th>净盈亏</th><th>均笔</th><th>盈亏比</th></tr></thead>' +
+      '<tbody>' +
+      statsDirectionRow('多', s.byDirection.long) +
+      statsDirectionRow('空', s.byDirection.short) +
+      '</tbody></table></div>';
+
+    var reasonRows = s.byReason.map(function (g) {
+      return '<tr><td class="st-reason" title="' + esc(g.reason) + '">' + esc(g.reason) + '</td>' +
+        '<td>' + g.count + '</td>' +
+        '<td>' + g.winRate.toFixed(1) + '%</td>' +
+        '<td class="' + pnlClass(g.total) + '">' + money(g.total) + '</td>' +
+        '<td>' + money(g.avg) + '</td></tr>';
+    }).join('');
+    var reasonTable = '<div class="st-table-wrap"><table class="st-table">' +
+      '<thead><tr><th>平仓原因</th><th>笔数</th><th>胜率</th><th>净盈亏</th><th>均笔</th></tr></thead>' +
+      '<tbody>' + reasonRows + '</tbody></table></div>';
+
+    html += '<div class="st-cards">' +
+      statsCard('收益指标', '<div class="st-kv-grid">' + profitKv + '</div>') +
+      statsCard('风险与连胜', '<div class="st-kv-grid">' + riskKv + '</div>') +
+      statsCard('方向表现', dirTable) +
+      statsCard('平仓原因', reasonTable) +
+      '</div>';
+    return html;
+  }
+
+  function buildDiagnosisHtml(s) {
+    var r = s.r;
+    var rKv = [
+      statsKv('R 覆盖', r.count + ' / ' + s.count + ' (' + r.coverage.toFixed(1) + '%)'),
+      statsKv('总 R', r.count ? fmtR(r.sumR) : '—', pnlClass(r.sumR)),
+      statsKv('期望 R', r.count ? fmtR(r.avgR) : '—', pnlClass(r.avgR)),
+      statsKv('平均盈利 R', r.count ? fmtR(r.avgWinR) : '—', r.avgWinR > 0 ? 'up' : ''),
+      statsKv('平均亏损 R', r.count ? (r.avgLossR > 0 ? '-' + r.avgLossR.toFixed(2) + 'R' : '0.00R') : '—',
+        r.avgLossR > 0 ? 'down' : ''),
+      statsKv('R 盈亏比', fmtRatio(r.payoffRatio), ''),
+      statsKv('R 最大回撤', r.maxDDR > 0 ? '-' + r.maxDDR.toFixed(2) + 'R' : '0.00R',
+        r.maxDDR > 0 ? 'down' : '')
+    ].join('');
+    var rCard = statsCard('R 倍数',
+      '<div class="st-kv-grid">' + rKv + '</div>' +
+      (r.count ? statsBarsHtml(r.buckets) : '<div class="st-hint">尚无带初始止损的成交（旧记录或未设止损），R 口径指标暂不可用。</div>'));
+
+    var ex = s.excursion;
+    var exKv = [
+      statsKv('K 线覆盖', ex.count + ' / ' + s.count + ' (' + ex.coverage.toFixed(1) + '%)'),
+      statsKv('平均 MFE', ex.avgMfe != null ? money(ex.avgMfe) : '—', ''),
+      statsKv('平均 MAE', ex.avgMae != null ? '-' + ex.avgMae.toFixed(2) : '—', ex.avgMae > 0 ? 'down' : ''),
+      statsKv('盈利单捕获率', ex.winnerCaptureAvg != null ? ex.winnerCaptureAvg.toFixed(1) + '%' : '—', ''),
+      statsKv('盈利单回吐率', ex.winnerGivebackAvg != null ? ex.winnerGivebackAvg.toFixed(1) + '%' : '—', '')
+    ].join('');
+    var exBars = '';
+    if (ex.count) {
+      if (ex.mfeRCount > 0) {
+        exBars += '<div class="st-sub-title">MFE 分布（R 口径）</div>' + statsBarsHtml(ex.mfeRBuckets) +
+          '<div class="st-sub-title">MAE 分布（R 口径）</div>' + statsBarsHtml(ex.maeRBuckets);
+      } else {
+        exBars += '<div class="st-hint">有初始止损的成交不足以生成 R 口径 MFE/MAE 分布。</div>';
+      }
+    } else {
+      exBars += '<div class="st-hint">没有可匹配的 K 线数据，无法估算 MAE/MFE（按 K 线高低点估算，自动止损/止盈所在 K 线可能包含触发后价格）。</div>';
+    }
+    var exCard = statsCard('MAE / MFE',
+      '<div class="st-kv-grid">' + exKv + '</div>' + exBars +
+      (ex.count ? '<div class="st-hint">按 K 线高低点估算，自动止损/止盈所在 K 线可能包含触发后的价格。</div>' : ''));
+
+    var lcRows =
+      statsSummaryRow('按成交笔数', s) +
+      statsSummaryRow('按持仓生命周期', s.lifecycleSummary);
+    var lcCard = statsCard('统计口径对比',
+      stTable(['口径', '笔数', '胜率', '净盈亏', '均笔', '盈亏比', '利润因子', '平均R'], [lcRows]) +
+      '<div class="st-hint">按持仓生命周期会合并同一持仓编号的分批平仓' +
+      (s.openLifecycleCount ? '；另有 ' + s.openLifecycleCount + ' 个未完成生命周期未计入' : '') + '。</div>');
+
+    var tagRows = s.byTag.map(function (g) {
+      return '<tr><td class="st-reason" title="' + esc(g.tag) + '">' + esc(g.tag) + '</td>' +
+        '<td>' + g.count + '</td><td>' + g.winRate.toFixed(1) + '%</td>' +
+        '<td class="' + pnlClass(g.total) + '">' + money(g.total) + '</td>' +
+        '<td>' + money(g.avg) + '</td>' +
+        '<td>' + (g.r.count ? fmtR(g.r.avgR) : '—') + '</td>' +
+        '<td>' + fmtRatio(g.profitFactor) + '</td></tr>';
+    }).join('');
+    var tagCard = statsCard('标签表现',
+      (s.byTag.length
+        ? stTable(['标签', '笔数', '胜率', '净盈亏', '均笔', '平均R', '利润因子'], [tagRows])
+        : '<div class="st-hint">还没有带标签的成交（未标签 ' + s.untaggedCount + ' 笔）。</div>') +
+      '<div class="st-hint">一只成交可计入多个标签；未标签成交不计入标签分组（当前 ' + s.untaggedCount + ' 笔）。</div>');
+
+    function timeRows(groups, labelKey, onlyNonEmpty) {
+      var rows = [];
+      for (var i = 0; i < groups.length; i++) {
+        var g = groups[i];
+        if (onlyNonEmpty && !g.count) continue;
+        rows.push('<tr><td class="st-dir">' + esc(g[labelKey]) + '</td>' +
+          '<td>' + g.count + '</td>' +
+          '<td>' + (g.count ? g.winRate.toFixed(1) + '%' : '—') + '</td>' +
+          '<td class="' + pnlClass(g.total) + '">' + (g.count ? money(g.total) : '0.00') + '</td>' +
+          '<td>' + (g.count ? money(g.avg) : '—') + '</td>' +
+          '<td>' + (g.r.count ? fmtR(g.r.avgR) : '—') + '</td></tr>');
+      }
+      return rows.join('');
+    }
+    var weekdayCard = statsCard('按星期（开仓）',
+      stTable(['星期', '笔数', '胜率', '净盈亏', '均笔', '平均R'],
+        [timeRows(s.byWeekday, 'label', false)]));
+    var hourRows = timeRows(s.byHour, 'label', true);
+    var hourCard = statsCard('按时段（开仓）',
+      (hourRows
+        ? stTable(['时段', '笔数', '胜率', '净盈亏', '均笔', '平均R'], [hourRows])
+        : '<div class="st-hint">暂无成交。</div>') +
+      '<div class="st-hint">时间为数据里的服务器时间（按 UTC 字段分组）。</div>');
+    var durationCard = statsCard('按持仓时长',
+      stTable(['时长', '笔数', '胜率', '净盈亏', '均笔', '平均R'],
+        [timeRows(s.byDuration, 'label', false)]));
+
+    return '<div class="st-cards">' + rCard + exCard + lcCard + tagCard +
+      weekdayCard + hourCard + durationCard + '</div>';
+  }
+
+  function rollingSparkline(points) {
+    var vals = points.map(function (p) { return p.avg; });
+    if (!vals.length) return '';
+    var min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+    if (!isFinite(min) || !isFinite(max)) return '';
+    if (max - min < 1e-9) { max += 1; min -= 1; }
+    var W = 320, H = 64, pad = 4;
+    var coords = vals.map(function (v, i) {
+      var x = vals.length === 1 ? W / 2 : pad + i / (vals.length - 1) * (W - pad * 2);
+      var y = pad + (max - v) / (max - min) * (H - pad * 2);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    return '<svg class="st-spark" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="滚动均笔走势">' +
+      '<polyline points="' + coords + '" fill="none" stroke="var(--up)" stroke-width="2" stroke-linejoin="round"/></svg>';
+  }
+
+  function buildRiskHtml(s, sim) {
+    var ra = s.riskAdjusted;
+    var raKv = [
+      statsKv('单笔 Sharpe', fmtRatio(ra.sharpe), pnlClass(ra.sharpe), '平均盈亏 / 单笔盈亏标准差（不年化）'),
+      statsKv('t 值', fmtNum(ra.tStat, 2), '', '平均盈亏 / (标准差 / √笔数)'),
+      statsKv('近似 p 值', fmtPValue(ra.pValue), '', '双侧正态近似，小样本仅供参考'),
+      statsKv('Sortino', fmtRatio(ra.sortino), pnlClass(ra.sortino), '平均盈亏 / 下行波动（目标 0，按总笔数）'),
+      statsKv('Calmar', fmtRatio(ra.calmar), pnlClass(ra.calmar), '收益率 / 最大回撤%'),
+      statsKv('Omega(0)', fmtRatio(ra.omega), '', '阈值 0 时与利润因子同值'),
+      statsKv('Kelly', fmtKelly(ra.kelly), pnlClass(ra.kelly), '按当前胜率与盈亏比估算，样本少时慎用'),
+      statsKv('每小时收益效率', ra.pnlPerHour != null ? money(ra.pnlPerHour) + '/小时' : '—',
+        pnlClass(ra.pnlPerHour), '总盈亏 / 累计持仓小时')
+    ].join('');
+    var raCard = statsCard('风险调整指标', '<div class="st-kv-grid">' + raKv + '</div>');
+
+    var dds = s.drawdownStats;
+    var ep = dds.maxDDEpisode;
+    var epDur = ep
+      ? ep.durationTrades + ' 笔 / ' + fmtDuration(ep.durationSec) + (ep.recoveryIdx == null ? '（未恢复）' : '')
+      : '—';
+    var ddKv = [
+      statsKv('最大回撤', (s.maxDD > 0 ? '-' : '') + s.maxDD.toFixed(2), s.maxDD > 0 ? 'down' : ''),
+      statsKv('最大回撤持续', epDur),
+      statsKv('最大回撤恢复', ep ? (ep.recoveryIdx != null && ep.recoverySec != null ? fmtDuration(ep.recoverySec) : '未恢复') : '—'),
+      statsKv('最长水下时间', dds.longestUnderwater
+        ? fmtDuration(dds.longestUnderwater.durationSec) + ' / ' + dds.longestUnderwater.durationTrades + ' 笔'
+        : '—'),
+      statsKv('当前状态', dds.underwater ? '水下 ' + fmtDuration(dds.currentUnderwaterSec) : '在峰值'),
+      statsKv('含浮盈最大回撤', s.mtm
+        ? ((s.mtm.maxDD > 0 ? '-' : '') + s.mtm.maxDD.toFixed(2) +
+          (s.mtm.maxDDPct != null ? ' (' + s.mtm.maxDDPct.toFixed(1) + '%)' : ''))
+        : '—')
+    ].join('');
+    var ddCard = statsCard('回撤时间结构', '<div class="st-kv-grid">' + ddKv + '</div>');
+
+    var c = s.concentration;
+    var concKv = [
+      statsKv('前 1 笔利润占比', c.top1Share != null ? c.top1Share.toFixed(1) + '%' : '—'),
+      statsKv('前 5 笔利润占比', c.top5Share != null ? c.top5Share.toFixed(1) + '%' : '—'),
+      statsKv('前 10% 笔利润占比', c.top10PctShare != null ? c.top10PctShare.toFixed(1) + '%' : '—'),
+      statsKv('去掉最好一笔净盈亏', c.netExcludingBest != null ? money(c.netExcludingBest) : '—',
+        pnlClass(c.netExcludingBest)),
+      statsKv('去掉前三笔净盈亏', c.netExcludingTop3 != null ? money(c.netExcludingTop3) : '—',
+        pnlClass(c.netExcludingTop3))
+    ].join('');
+    var concWarn = s.total > 0 && (c.profitableWithoutBest === false ||
+      (c.top1Share != null && c.top1Share > 50))
+      ? '<div class="st-warn-badge">收益较集中在少数交易，注意样本依赖</div>' : '';
+    var concCard = statsCard('收益集中度', '<div class="st-kv-grid">' + concKv + '</div>' + concWarn);
+
+    var half = s.splitHalf;
+    var halfCard;
+    if (!half) {
+      halfCard = statsCard('前半段 / 后半段', '<div class="st-hint">至少需要 2 笔成交。</div>');
+    } else {
+      halfCard = statsCard('前半段 / 后半段',
+        stTable(['区间', '笔数', '胜率', '净盈亏', '均笔', '盈亏比', '利润因子', '平均R'], [
+          statsSummaryRow('前半段', half.first),
+          statsSummaryRow('后半段', half.second)
+        ]));
+    }
+
+    var rollingCard;
+    if (!s.rolling.length) {
+      rollingCard = statsCard('滚动 ' + s.rollingWindow + ' 笔',
+        '<div class="st-hint">至少需要 ' + s.rollingWindow + ' 笔成交（当前 ' + s.count + ' 笔）。</div>');
+    } else {
+      var latest = s.rolling[s.rolling.length - 1];
+      var rollingKv = [
+        statsKv('最新窗口胜率', latest.winRate.toFixed(1) + '%', ''),
+        statsKv('最新窗口均笔', money(latest.avg), pnlClass(latest.avg)),
+        statsKv('最新窗口利润因子', fmtRatio(latest.profitFactor), ''),
+        statsKv('最新窗口平均R', latest.r.count ? fmtR(latest.r.avgR) : '—',
+          pnlClass(latest.r.avgR))
+      ].join('');
+      var recent = s.rolling.slice(-5).map(function (p) {
+        return '<tr><td>#' + p.endIndex + '</td><td>' + p.winRate.toFixed(1) + '%</td>' +
+          '<td class="' + pnlClass(p.total) + '">' + money(p.total) + '</td>' +
+          '<td>' + money(p.avg) + '</td></tr>';
+      }).join('');
+      rollingCard = statsCard('滚动 ' + s.rollingWindow + ' 笔',
+        '<div class="st-kv-grid">' + rollingKv + '</div>' +
+        rollingSparkline(s.rolling) +
+        stTable(['截止', '胜率', '净盈亏', '均笔'], [recent]));
+    }
+
+    var simCard;
+    if (!sim || !sim.count) {
+      simCard = statsCard('Bootstrap / 蒙特卡洛', '<div class="st-hint">至少 1 笔平仓记录后生成模拟分布。</div>');
+    } else {
+      var simKv = [
+        statsKv('期望收益 95% CI', '[' + money(sim.avgCI[0]) + ', ' + money(sim.avgCI[1]) + ']',
+          sim.avgCI[0] > 0 ? 'up' : ''),
+        statsKv('总盈亏 95% CI', '[' + money(sim.totalCI[0]) + ', ' + money(sim.totalCI[1]) + ']', ''),
+        statsKv('胜率 95% CI', '[' + sim.winRateCI[0].toFixed(1) + '%, ' + sim.winRateCI[1].toFixed(1) + '%]', ''),
+        statsKv('重采样盈利概率', sim.profitProb.toFixed(1) + '%', sim.profitProb >= 50 ? 'up' : 'down'),
+        statsKv('最大回撤 P95', (sim.maxDDP95 > 0 ? '-' : '') + sim.maxDDP95.toFixed(2), 'down'),
+        statsKv('最长连亏 P95', sim.maxLossStreakP95 + ' 笔', ''),
+        statsKv('双倍历史回撤概率', sim.doubleDDProb != null ? sim.doubleDDProb.toFixed(1) + '%' : '—')
+      ].join('');
+      simCard = statsCard('Bootstrap / 蒙特卡洛',
+        '<div class="st-kv-grid">' + simKv + '</div>' +
+        '<div class="st-hint">重采样 ' + sim.iterations + ' 次（固定种子，结果可复现）· 仅统计参考。</div>');
+    }
+
+    return '<div class="st-cards">' + raCard + ddCard + concCard + halfCard + rollingCard + simCard + '</div>';
+  }
+
+  function renderStatsDialog() {
+    if (!statsCtx) return;
+    var pane = statsCtx.pane;
+    if (!pane || !pane.book) { closeStatsDialog(); return; }
+    $('statsScope').textContent = srvLabel(state.serverId) + ' · ' + state.symbol + ' · ' + perLabel(pane.period);
+    var data = getStatsData(pane);
+    var s = data.s;
+    var sim = data.sim;
+    if (statsCtx.tab !== 'diagnosis' && statsCtx.tab !== 'risk') statsCtx.tab = 'overview';
+    syncStatsTabs(s);
+    var body = $('statsBody');
+    var keepScroll = body.scrollTop;
+    var html = statsNoteHtml(s);
+    if (!s.count) {
+      html += '<div class="stats-empty" id="statsEmpty">还没有平仓记录，平掉一笔持仓后这里会自动出现统计。</div>';
+      body.innerHTML = html;
+      body.scrollTop = 0;
+      return;
+    }
+    html += statsWarningsHtml(s);
+    if (statsCtx.tab === 'diagnosis') html += buildDiagnosisHtml(s);
+    else if (statsCtx.tab === 'risk') html += buildRiskHtml(s, sim);
+    else html += buildOverviewHtml(s);
+    body.innerHTML = html;
+    body.scrollTop = keepScroll;
+    if (statsCtx.tab === 'overview') bindStatsChart(s, statsCtx.chartMode);
+  }
+
   function doTrade(dir) {
     var pane = activePane();
     if (!pane || !pane.book) return;
-    if (!pane.bars.length || !pane.bars[pane.cursor]) { hint('还没有数据'); return; }
+    if (!pane.bars.length || !visibleBar(pane)) { hint('还没有数据'); return; }
 
     var entryEl = $('entryReason');
     var entryReason = reasonText(entryEl);
@@ -2289,7 +3960,8 @@
       tp: isFinite(tp) ? tp : null,
       entryReason: entryReason,
       slReason: slReason,
-      tpReason: tpReason
+      tpReason: tpReason,
+      tags: entryTagSel.slice()
     });
     if (!pos) return;
 
@@ -2302,6 +3974,7 @@
     clearNeed(entryEl);
     clearNeed(slReasonEl);
     clearNeed(tpReasonEl);
+    resetEntryTags();
     if (pane.drawLayer) pane.drawLayer.requestRedraw();
   }
 
@@ -2321,11 +3994,13 @@
       lots: pane.book.lots,
       contract: pane.book.contract,
       oco: pane.book.oco,
-      entryReason: entryReason
+      entryReason: entryReason,
+      tags: entryTagSel.slice()
     });
     if (order) {
       entryEl.value = '';
       clearNeed(entryEl);
+      resetEntryTags();
     }
     if (pane.drawLayer) pane.drawLayer.requestRedraw();
     return order;
@@ -2792,7 +4467,7 @@
     if (price === null || price === undefined) return;
 
     var book = pane.book;
-    var curBar = pane.bars[pane.cursor];
+    var curBar = visibleBar(pane);
     if (!curBar) return;
     var close = curBar.close;
     var dg = pane.digits;
@@ -2951,8 +4626,6 @@
     $('btnPrev').addEventListener('click', function () { step(-1); });
     $('btnNext').addEventListener('click', function () { step(1); });
     $('btnPlay').addEventListener('click', togglePlay);
-    $('btnRewind').addEventListener('click', gotoStart);
-    $('btnEnd').addEventListener('click', gotoEnd);
     $('btnShowAll').addEventListener('click', function () {
       gotoEnd();
       var d = driverPane();
@@ -2960,7 +4633,11 @@
     });
     $('cursorSlider').addEventListener('input', function (e) {
       stopPlay();
+      if (isExplicitMode()) { explicitSetCutFromSlider(parseInt(e.target.value, 10)); return; }
       setCursor(parseInt(e.target.value, 10));
+    });
+    $('playResolutionSelect').addEventListener('change', function () {
+      switchPlayResolution(this.value);
     });
     $('speedSelect').addEventListener('change', function (e) {
       state.speed = parseInt(e.target.value, 10);
@@ -3093,6 +4770,44 @@
       hint(on ? '挂单 OCO 已开启：任一挂单成交会撤销其余' : '挂单 OCO 已关闭：挂单独立触发');
     });
 
+    // 策略标签选择器
+    $('entryTagList').addEventListener('click', function (e) {
+      var del = e.target.closest('[data-tag-del]');
+      if (del) {
+        var name = del.getAttribute('data-tag-del');
+        var custom = readCustomTags().filter(function (t) { return t !== name; });
+        writeCustomTags(custom);
+        entryTagSel = entryTagSel.filter(function (t) { return t !== name; });
+        syncEntryTags();
+        return;
+      }
+      var chip = e.target.closest('[data-tag]');
+      if (chip) toggleEntryTag(chip.getAttribute('data-tag'));
+    });
+    $('btnTagAdd').addEventListener('click', function () {
+      var row = $('tagAddRow');
+      row.hidden = !row.hidden;
+      if (!row.hidden) {
+        var input = $('newTagInput');
+        input.value = '';
+        setTimeout(function () { try { input.focus(); } catch (e) { } }, 0);
+      }
+    });
+    $('btnTagAddConfirm').addEventListener('click', addCustomTagFromInput);
+    $('btnTagAddCancel').addEventListener('click', function () {
+      $('tagAddRow').hidden = true;
+      $('newTagInput').value = '';
+    });
+    $('newTagInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { e.preventDefault(); addCustomTagFromInput(); }
+      else if (e.key === 'Escape') {
+        e.preventDefault();
+        $('tagAddRow').hidden = true;
+        this.value = '';
+      }
+    });
+    syncEntryTags();
+
     $('btnToggleHistory').addEventListener('click', function () {
       setShowHistory(!state.showHistory);
     });
@@ -3114,8 +4829,76 @@
       if (!item || !p || !p.book) return;
       var t = p.book.trades.filter(function (x) { return x.id === item.dataset.id; })[0];
       if (!t) return;
+      if (p !== p0()) return;
+      stopPlay();
+      if (isExplicitMode()) {
+        var base = baseBarsNow();
+        var bp = t.basisPeriod != null ? Number(t.basisPeriod) : p.period;
+        var cut;
+        if (base && bp === base.period) {
+          cut = t.entryTime + base.period * 60;
+        } else {
+          var native = p.bars[p.book.idxOfTime(t.entryTime)];
+          cut = native ? native.time + p.period * 60
+            : t.entryTime + (base ? base.period * 60 : 60);
+        }
+        var bounds = explicitBounds();
+        if (bounds.maxCut) {
+          if (cut < bounds.minCut) cut = bounds.minCut;
+          if (cut > bounds.maxCut) cut = bounds.maxCut;
+          var oldCut = state.replayActive ? state.replayCut : 0;
+          applyExplicitCut(cut, { reveal: oldCut > 0 && cut > oldCut });
+        }
+        return;
+      }
       var idx = p.book.idxOfTime(t.entryTime);
-      if (idx >= 0 && p === p0()) { stopPlay(); setCursor(idx); }
+      if (idx >= 0) setCursor(idx);
+    });
+
+    // 回测统计弹窗
+    $('statsBlock').addEventListener('click', function (e) {
+      if (e.target.closest('#btnOpenStats')) {
+        e.preventDefault();
+        openStatsDialog();
+      }
+    });
+    $('statsClose').addEventListener('click', closeStatsDialog);
+    $('statsDialog').addEventListener('click', function (e) {
+      if (e.target === this) closeStatsDialog();
+    });
+    $('statsTabs').addEventListener('click', function (e) {
+      var btn = e.target.closest('button[data-stab]');
+      if (!btn || !statsCtx) return;
+      statsCtx.tab = btn.getAttribute('data-stab');
+      renderStatsDialog();
+      var body = $('statsBody');
+      if (body) body.scrollTop = 0;
+    });
+    $('statsBody').addEventListener('click', function (e) {
+      var btn = e.target.closest('[data-chart-mode]');
+      if (!btn || !statsCtx || btn.disabled) return;
+      statsCtx.chartMode = btn.getAttribute('data-chart-mode');
+      renderStatsDialog();
+    });
+    $('statsCapital').addEventListener('input', function () {
+      var v = parseFloat(this.value);
+      if (isFinite(v) && v > 0) {
+        statsCapital = v;
+        try { localStorage.setItem(STATS_CAPITAL_KEY, String(v)); } catch (e) { }
+        renderStatsDialog();
+      }
+    });
+    $('statsCapital').addEventListener('change', function () {
+      var v = parseFloat(this.value);
+      if (!isFinite(v) || v <= 0) {
+        this.value = String(statsCapital);
+        hint('起始资金需大于 0');
+        return;
+      }
+      statsCapital = v;
+      this.value = String(v);
+      try { localStorage.setItem(STATS_CAPITAL_KEY, String(v)); } catch (e) { }
+      renderStatsDialog();
     });
 
     document.addEventListener('keydown', onKey);
@@ -3129,6 +4912,7 @@
     // 新打开的指标可能是第一次用到, 先把缺失的算出来再建 series
     var keys = enabledIndicatorKeys();
     state.panes.forEach(function (p) {
+      if (isExplicitMode()) { p.ind = {}; p._indAux = {}; }
       computeIndicators(p, keys);
       var r = null;
       try { r = p.chart.timeScale().getVisibleLogicalRange(); } catch (e) { }
@@ -3159,6 +4943,7 @@
 
   function onKey(e) {
     if (ChartStyle.isOpen()) return;
+    if (statsCtx) return;
     if (closeReasonCtx) return;
     var undoKey = (e.ctrlKey || e.metaKey) && String(e.key).toLowerCase() === 'z';
     // 面板打开时, Ctrl+Z 始终作用于面板所属窗格, 不依赖 activePane
@@ -3206,6 +4991,20 @@
     var d = driverPane();
     if (!d || !d.bars.length) return;
     var ts = Math.floor(new Date(v + 'T00:00:00Z').getTime() / 1000);
+    if (isExplicitMode()) {
+      stopPlay();
+      var idx = nearestIndex(d, ts);
+      if (idx < 0) { hint('该日期之后没有数据'); return; }
+      var base = baseBarsNow();
+      var step = state.playResolution * 60;
+      var cut = Math.ceil((d.bars[idx].time + (base ? base.period * 60 : step)) / step) * step;
+      var bounds = explicitBounds();
+      if (cut > bounds.maxCut) cut = bounds.maxCut;
+      if (cut < bounds.minCut) cut = bounds.minCut;
+      var oldCut = state.replayActive ? state.replayCut : 0;
+      applyExplicitCut(cut, { reveal: oldCut > 0 && cut > oldCut });
+      return;
+    }
     var idx = nearestIndex(d, ts);
     if (idx < 0) { hint('该日期之后没有数据'); return; }
     stopPlay();
@@ -3263,8 +5062,16 @@
   function exportTrades() {
     var p = activePane();
     if (!p || !p.book || !p.book.trades.length) { hint('还没有平仓记录'); return; }
-    var head = '开仓时间,方向,开仓价,手数,入场理由,平仓时间,平仓价,平仓原因,平仓理由,止损价,止损理由,止盈价,止盈理由,盈亏';
-    var lines = p.book.trades.map(function (t) {
+    var head = '开仓时间,方向,开仓价,手数,入场理由,平仓时间,平仓价,平仓原因,平仓理由,止损价,止损理由,止盈价,止盈理由,盈亏,标签,初始止损,初始风险,R倍数,MFE,MAE';
+    var exportCtx = statsContextForPane(p);
+    var enriched = window.TradeStats && TradeStats.enrichTrades
+      ? TradeStats.enrichTrades(p.book.trades, {
+        bars: exportCtx.bars,
+        basePeriod: exportCtx.basePeriod || null,
+        defaultBasisPeriod: p.period
+      }) : [];
+    var lines = p.book.trades.map(function (t, i) {
+      var e = enriched[i] || {};
       return [
         csvCell(fmtTime(t.entryTime)),
         csvCell(t.dir === 1 ? '多' : '空'),
@@ -3279,7 +5086,13 @@
         csvText(t.slReason),
         csvCell(t.tp != null ? t.tp.toFixed(p.digits) : ''),
         csvText(t.tpReason),
-        csvCell(t.pnl.toFixed(2))
+        csvCell(t.pnl.toFixed(2)),
+        csvText(Array.isArray(t.tags) && t.tags.length ? t.tags.join('|') : ''),
+        csvCell(e.initialSl != null ? e.initialSl.toFixed(p.digits) : ''),
+        csvCell(e.initialRisk != null ? e.initialRisk.toFixed(2) : ''),
+        csvCell(e.rMultiple != null ? e.rMultiple.toFixed(2) : ''),
+        csvCell(e.mfe != null ? e.mfe.toFixed(2) : ''),
+        csvCell(e.mae != null ? e.mae.toFixed(2) : '')
       ].join(',');
     });
     var csv = '\ufeff' + head + '\r\n' + lines.join('\r\n');
@@ -3296,6 +5109,7 @@
 
   function boot() {
     state.showHistory = readHistoryVisible();
+    state.playResolution = readPlayResolution();
     drawDefaults = readDrawDefaults();
     buildToolbar();
     bindUI();
@@ -3310,6 +5124,7 @@
 
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
+        closeStatsDialog();
         closeReasonDialog();
         closeLevelPanel();
         closePaneLayoutPanel();
@@ -3343,6 +5158,8 @@
         setLayout: setLayout,
         setPaneLayout: setPaneLayout,
         openSettings: openChartSettings,
+        openStats: openStatsDialog,
+        closeStats: closeStatsDialog,
         placeOrder: function (type, price, reason) {
           if (reason != null) $('entryReason').value = reason;
           return placePendingOrder(type, price);
@@ -3359,6 +5176,10 @@
           var p = activePane();
           return p && p.book ? p.book.setLevel(id, kind, price, lots, reason) : null;
         },
+        setResolution: switchPlayResolution,
+        setReplayCut: function (cut) { applyExplicitCut(cut, { reveal: false }); },
+        getResolution: function () { return state.playResolution; },
+        viewBars: function () { var p = activePane(); return p ? viewBarsOf(p) : []; },
         clearLevel: function (id, kind) {
           var p = activePane();
           return p && p.book ? p.book.clearLevel(id, kind) : false;

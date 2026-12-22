@@ -160,13 +160,14 @@
     var bars = this.getBars ? this.getBars() : null;
     if (!bars || !bars.length) return null;
 
-    var idx = -1;
+    var idx = -1, floor = -1;
     var lo = 0, hi = bars.length - 1;
     while (lo <= hi) {
       var mid = (lo + hi) >> 1;
       if (bars[mid].time === time) { idx = mid; break; }
-      if (bars[mid].time < time) lo = mid + 1; else hi = mid - 1;
+      if (bars[mid].time < time) { floor = mid; lo = mid + 1; } else hi = mid - 1;
     }
+    if (idx < 0) idx = floor;       // 时间落在某根 K 线内部(如分辨率模式的开仓时间)
     if (idx < 0) return null;
 
     var cx = ts.logicalToCoordinate(idx);

@@ -13,12 +13,30 @@
     'entry-line': 1
   };
   var REASON_MAX = 500;
+  var TAG_MAX_COUNT = 12;
+  var TAG_MAX_LEN = 20;
 
   /** 理由统一清洗: 去首尾空白、折叠连续空白、限制长度; 全空白返回空串 */
   function cleanReason(v) {
     var s = v == null ? '' : String(v);
     s = s.replace(/\s+/g, ' ').trim();
     return s.length > REASON_MAX ? s.slice(0, REASON_MAX) : s;
+  }
+
+  /** 标签清洗: 去空白/折叠空格/截断/去重, 保持原顺序 */
+  function normalizeTags(v) {
+    if (!Array.isArray(v)) return [];
+    var out = [];
+    var seen = Object.create(null);
+    for (var i = 0; i < v.length && out.length < TAG_MAX_COUNT; i++) {
+      var s = v[i] == null ? '' : String(v[i]).replace(/\s+/g, ' ').trim();
+      if (!s) continue;
+      if (s.length > TAG_MAX_LEN) s = s.slice(0, TAG_MAX_LEN);
+      if (seen[s]) continue;
+      seen[s] = true;
+      out.push(s);
+    }
+    return out;
   }
 
   // 挂单: 买入限价/卖出限价/买入止损/卖出止损
@@ -71,10 +89,12 @@
     this.onUpdate = opts.onUpdate || function () {};
     this.onHint = opts.onHint || function () {};
     this.onEditLevel = opts.onEditLevel || function () {};
+    this.getBasisPeriod = opts.getBasisPeriod || null;
 
     this.symbol = '';
     this.digits = 2;
     this.bars = [];
+    this.market = null;
     this.lots = 0.1;
     this.contract = 100;
     this.showHistory = opts.showHistory !== false;
@@ -197,6 +217,7 @@
       p.sl = value;
       p.slLots = lv;
       p.slReason = why;
+      this._captureInitialSl(p, value);
     } else {
       p.tp = value;
       p.tpLots = lv;
@@ -235,6 +256,7 @@
     if (!parsed.ok) return null;
     if (kind === 'sl') p.slLots = parsed.value;
     else p.tpLots = parsed.value;
+    if (kind === 'sl' && p.sl != null) this._captureInitialSl(p, p.sl);
     this.onUpdate();
     return { price: p[kind], lots: this.levelLots(p, kind) };
   };
@@ -250,6 +272,7 @@
     }
     if (kind === 'sl') p.slReason = why;
     else p.tpReason = why;
+    if (kind === 'sl' && p.sl != null) this._captureInitialSl(p, p.sl);
     this.onUpdate();
     return { price: p[kind], lots: this.levelLots(p, kind) };
   };
@@ -318,12 +341,23 @@
   TradeBook.prototype.idxOfTime = function (time) {
     var bars = this.bars;
     var lo = 0, hi = bars.length - 1;
+    var floor = -1;
     while (lo <= hi) {
       var mid = (lo + hi) >> 1;
       if (bars[mid].time === time) return mid;
-      if (bars[mid].time < time) lo = mid + 1; else hi = mid - 1;
+      if (bars[mid].time < time) { floor = mid; lo = mid + 1; } else hi = mid - 1;
     }
-    return -1;
+    return floor;
+  };
+
+  TradeBook.prototype.setMarket = function (m) {
+    this.market = (m && typeof m.close === 'number' && isFinite(m.close)) ? m : null;
+  };
+
+  TradeBook.prototype._displayTime = function () {
+    if (this.market && this.market.time != null) return this.market.time;
+    var bar = this.bars[this.getCursor()];
+    return bar ? bar.time : 0;
   };
 
   TradeBook.prototype.entryIdx = function () {
@@ -377,6 +411,10 @@
       lots: roundLots(opts.lots != null ? opts.lots : this.lots),
       contract: opts.contract != null ? opts.contract : this.contract,
       entryReason: cleanReason(opts.entryReason),
+      tags: normalizeTags(opts.tags),
+      basisPeriod: opts.basisPeriod != null ? opts.basisPeriod
+        : (this.getBasisPeriod ? this.getBasisPeriod() : null),
+      initialSl: null,
       sl: opts.sl != null ? opts.sl : null,
       tp: opts.tp != null ? opts.tp : null,
       slLots: opts.slLots != null ? opts.slLots : null,
@@ -386,14 +424,25 @@
     };
   };
 
+  /** 第一次拥有有效止损时快照初始止损; 之后移动/清除止损都不再改它 */
+  TradeBook.prototype._captureInitialSl = function (pos, price) {
+    if (!pos || pos.initialSl != null) return;
+    var v = Number(price);
+    if (!isFinite(v) || v <= 0) return;
+    if (!(Math.abs(pos.entryPrice - v) > 0)) return;
+    pos.initialSl = v;
+  };
+
   TradeBook.prototype.open = function (dir, extra) {
-    if (!this.bars.length) {
+    if (!this.bars.length && !this.market) {
       this.onHint('还没有数据');
       return null;
     }
     var idx = this.getCursor();
     var bar = this.bars[idx];
-    if (!bar) return null;
+    if (!bar && !this.market) return null;
+    var entryTime = this.market ? this.market.time : bar.time;
+    var entryPrice = this.market ? this.market.close : bar.close;
 
     var opts = extra || {};
     var entryReason = cleanReason(opts.entryReason);
@@ -412,7 +461,7 @@
       return null;
     }
 
-    var pos = this._newPosition(dir, bar.time, bar.close, opts);
+    var pos = this._newPosition(dir, entryTime, entryPrice, opts);
     pos.entryReason = entryReason;
     if (pos.sl != null) pos.slReason = slReason;
     if (pos.tp != null) pos.tpReason = tpReason;
@@ -429,6 +478,7 @@
       pos.tpLots = null;
       pos.tpReason = null;
     }
+    this._captureInitialSl(pos, pos.sl);
 
     this.positions.push(pos);
     this.activePosId = pos.id;
@@ -449,13 +499,15 @@
     if (!pos) return null;
     var idx = this.getCursor();
     var bar = this.bars[idx];
-    if (!bar) return null;
+    if (!bar && !this.market) return null;
     var why = cleanReason(exitReason);
     if (!why) {
       this.onHint('请填写平仓理由');
       return null;
     }
-    return this._settle(pos, bar.time, bar.close, cause || '手动平仓', false, why);
+    var exitTime = this.market ? this.market.time : bar.time;
+    var exitPrice = this.market ? this.market.close : bar.close;
+    return this._settle(pos, exitTime, exitPrice, cause || '手动平仓', false, why);
   };
 
   /** 一次平掉全部持仓, 返回成交记录数组 */
@@ -463,7 +515,7 @@
     if (!this.positions.length) return [];
     var idx = this.getCursor();
     var bar = this.bars[idx];
-    if (!bar) return [];
+    if (!bar && !this.market) return [];
     var why = cleanReason(exitReason);
     if (!why) {
       this.onHint('请填写平仓理由');
@@ -471,8 +523,10 @@
     }
     var closed = [];
     var list = this.positions.slice();
+    var exitTime = this.market ? this.market.time : bar.time;
+    var exitPrice = this.market ? this.market.close : bar.close;
     for (var i = 0; i < list.length; i++) {
-      var t = this._settle(list[i], bar.time, bar.close, cause || '全部平仓', true, why);
+      var t = this._settle(list[i], exitTime, exitPrice, cause || '全部平仓', true, why);
       if (t) closed.push(t);
     }
     // 逐笔结算时静默, 全部平完后只刷新一次面板/图表
@@ -483,6 +537,7 @@
   /* ------------------------------------------------------------ 挂单 */
 
   TradeBook.prototype.currentClose = function () {
+    if (this.market) return this.market.close;
     var bar = this.bars[this.getCursor()];
     return bar ? bar.close : null;
   };
@@ -528,12 +583,15 @@
       lots: roundLots(opts.lots != null ? opts.lots : this.lots),
       contract: opts.contract != null ? opts.contract : this.contract,
       entryReason: entryReason,
+      tags: normalizeTags(opts.tags),
       sl: opts.sl != null ? opts.sl : null,
       tp: opts.tp != null ? opts.tp : null,
       slReason: opts.sl != null ? slReason : null,
       tpReason: opts.tp != null ? tpReason : null,
       oco: opts.oco != null ? !!opts.oco : this.oco,
-      createdTime: this.bars[this.getCursor()] ? this.bars[this.getCursor()].time : 0
+      createdTime: this.market ? this.market.time
+        : (this.bars[this.getCursor()] ? this.bars[this.getCursor()].time : 0),
+      basisPeriod: this.getBasisPeriod ? this.getBasisPeriod() : null
     };
     this.orders.push(order);
     this.onHint('已挂 ' + ORDER_LABEL[type] + ' @ ' + price.toFixed(this.digits));
@@ -567,6 +625,7 @@
     var msgs = [];
     for (var i = 0; i < this.orders.length; i++) {
       var o = this.orders[i];
+      if (o.createdTime && bar.time <= o.createdTime) { rest.push(o); continue; }
       var fill = null;
       if (o.type === 'buy_limit') {
         if (bar.low <= o.price) fill = Math.min(o.price, bar.open);
@@ -584,8 +643,10 @@
 
       var pos = this._newPosition(ORDER_DIR[o.type], bar.time, fill, {
         id: o.id, lots: o.lots, contract: o.contract, entryReason: o.entryReason,
+        tags: o.tags, basisPeriod: o.basisPeriod,
         sl: o.sl, tp: o.tp, slReason: o.slReason, tpReason: o.tpReason
       });
+      this._captureInitialSl(pos, pos.sl);
       this.positions.push(pos);
       // 自动成交不抢走用户当前选中的持仓: 只有在没有选中项时才默认选中新仓
       if (!this.activePosId) this.activePosId = pos.id;
@@ -608,15 +669,17 @@
     return filled;
   };
 
-  TradeBook.prototype._settle = function (pos, exitTime, exitPrice, reason, silent, exitReason) {
-    var i = this._posIndex(pos.id);
-    if (i < 0) return null;
-    this.positions.splice(i, 1);
-    this.clearPendingLevel(pos.id);
-
-    var pnl = this._pnl(pos, exitPrice);
-    var trade = {
-      id: pos.id,
+  /** 统一构造平仓成交记录: 完整平仓和分批平仓共用, 保证风险/R/标签字段一致 */
+  TradeBook.prototype._tradeSnapshot = function (pos, id, lots, exitTime, exitPrice, reason, exitReason, pnl) {
+    var initialSl = pos.initialSl != null && isFinite(Number(pos.initialSl)) && Number(pos.initialSl) > 0
+      ? Number(pos.initialSl) : null;
+    var risk = null;
+    if (initialSl != null && lots > 0 && pos.contract > 0) {
+      var dist = Math.abs(pos.entryPrice - initialSl);
+      if (isFinite(dist) && dist > 0) risk = dist * lots * pos.contract;
+    }
+    return {
+      id: id,
       no: pos.no,
       dir: pos.dir,
       entryTime: pos.entryTime,
@@ -624,7 +687,7 @@
       entryReason: cleanReason(pos.entryReason),
       exitTime: exitTime,
       exitPrice: exitPrice,
-      lots: pos.lots,
+      lots: lots,
       contract: pos.contract,
       sl: pos.sl,
       tp: pos.tp,
@@ -632,10 +695,25 @@
       tpLots: pos.tpLots != null ? pos.tpLots : null,
       slReason: cleanReason(pos.slReason) || null,
       tpReason: cleanReason(pos.tpReason) || null,
+      initialSl: initialSl,
+      initialRisk: risk,
+      rMultiple: risk > 0 ? pnl / risk : null,
+      tags: normalizeTags(pos.tags),
+      basisPeriod: pos.basisPeriod != null ? pos.basisPeriod : null,
       reason: reason,
       exitReason: cleanReason(exitReason),
       pnl: pnl
     };
+  };
+
+  TradeBook.prototype._settle = function (pos, exitTime, exitPrice, reason, silent, exitReason) {
+    var i = this._posIndex(pos.id);
+    if (i < 0) return null;
+    this.positions.splice(i, 1);
+    this.clearPendingLevel(pos.id);
+
+    var pnl = this._pnl(pos, exitPrice);
+    var trade = this._tradeSnapshot(pos, pos.id, pos.lots, exitTime, exitPrice, reason, exitReason, pnl);
     this.trades.push(trade);
     this.trades.sort(function (a, b) { return a.exitTime - b.exitTime; });
 
@@ -654,6 +732,10 @@
 
   /** 单笔持仓的浮动盈亏: 光标在开仓之前时按 0 处理 */
   TradeBook.prototype.floatingOf = function (pos) {
+    if (this.market) {
+      if (pos.entryTime > this.market.time) return 0;
+      return this._pnl(pos, this.market.close);
+    }
     var bar = this.bars[this.getCursor()];
     if (!bar || pos.entryTime > bar.time) return 0;
     return this._pnl(pos, bar.close);
@@ -668,24 +750,31 @@
 
   /* ------------------------------------------------------------ 推进结算 */
 
+  TradeBook.prototype._processBar = function (bar) {
+    if (!bar) return;
+    if (this.orders.length) this._checkOrders(bar);
+    if (!this.positions.length) return;
+    // 当根刚成交/开仓的持仓不判止损止盈, 与单仓时代一致
+    var snapshot = this.positions.slice();
+    for (var k = 0; k < snapshot.length; k++) {
+      var pos = snapshot[k];
+      if (pos.entryTime >= bar.time) continue;
+      if (this._posIndex(pos.id) < 0) continue;
+      this._checkBar(pos, bar);
+    }
+  };
+
   TradeBook.prototype.onCursorMove = function (prev, next) {
     if (next <= prev) return;               // 回退不重算
     if (!this.positions.length && !this.orders.length) return;
-    for (var i = prev + 1; i <= next; i++) {
-      var bar = this.bars[i];
-      if (!bar) break;
-      if (this.orders.length) this._checkOrders(bar);
-      if (!this.positions.length) continue;
+    for (var i = prev + 1; i <= next; i++) this._processBar(this.bars[i]);
+  };
 
-      // 当根刚成交/开仓的持仓不判止损止盈, 与单仓时代一致
-      var snapshot = this.positions.slice();
-      for (var k = 0; k < snapshot.length; k++) {
-        var pos = snapshot[k];
-        if (pos.entryTime >= bar.time) continue;
-        if (this._posIndex(pos.id) < 0) continue;    // 同一根里已被前面的判断平掉
-        this._checkBar(pos, bar);
-      }
-    }
+  /** 显式播放分辨率模式: 每步用新揭示的基础源 K 线逐根结算 */
+  TradeBook.prototype.onRevealBars = function (barsList) {
+    if (!barsList || !barsList.length) return;
+    if (!this.positions.length && !this.orders.length) return;
+    for (var i = 0; i < barsList.length; i++) this._processBar(barsList[i]);
   };
 
   TradeBook.prototype._checkBar = function (pos, bar) {
@@ -717,27 +806,8 @@
       return;
     }
 
-    var trade = {
-      id: uid(),
-      no: pos.no,
-      dir: pos.dir,
-      entryTime: pos.entryTime,
-      entryPrice: pos.entryPrice,
-      entryReason: cleanReason(pos.entryReason),
-      exitTime: exitTime,
-      exitPrice: exitPrice,
-      lots: lots,
-      contract: pos.contract,
-      sl: pos.sl,
-      tp: pos.tp,
-      slLots: pos.slLots != null ? pos.slLots : null,
-      tpLots: pos.tpLots != null ? pos.tpLots : null,
-      slReason: cleanReason(pos.slReason) || null,
-      tpReason: cleanReason(pos.tpReason) || null,
-      reason: LEVEL_LABEL[kind],
-      exitReason: exitReason,
-      pnl: this._pnl(pos, exitPrice, lots)
-    };
+    var trade = this._tradeSnapshot(pos, uid(), lots, exitTime, exitPrice,
+      LEVEL_LABEL[kind], exitReason, this._pnl(pos, exitPrice, lots));
 
     // 用未取整的差值判断: 0.015 手持仓平 0.01 后只剩 0.005, 必须整笔平掉
     var rawRemaining = pos.lots - lots;
@@ -769,39 +839,19 @@
 
   /* ------------------------------------------------------------ 统计 */
 
-  TradeBook.prototype.stats = function () {
-    var ts = this.trades;
-    var total = 0, wins = 0, losses = 0, grossWin = 0, grossLoss = 0;
-    var best = 0, worst = 0;
-    var equity = 0, peak = 0, maxDD = 0;
-    var longCount = 0, shortCount = 0;
-    for (var i = 0; i < ts.length; i++) {
-      var t = ts[i];
-      total += t.pnl;
-      if (t.dir === 1) longCount++; else shortCount++;
-      if (t.pnl > 0) { wins++; grossWin += t.pnl; }
-      else if (t.pnl < 0) { losses++; grossLoss += -t.pnl; }
-      if (t.pnl > best) best = t.pnl;
-      if (t.pnl < worst) worst = t.pnl;
-      equity += t.pnl;
-      if (equity > peak) peak = equity;
-      if (peak - equity > maxDD) maxDD = peak - equity;
-    }
-    return {
-      count: ts.length,
-      wins: wins,
-      losses: losses,
-      longCount: longCount,
-      shortCount: shortCount,
+  /** 统计统一委托给 window.TradeStats (stats.js), 保留旧字段兼容调用方 */
+  TradeBook.prototype.stats = function (opts) {
+    var o = opts || {};
+    return global.TradeStats.compute(this.trades, {
+      capital: o.capital,
       openCount: this.positions.length,
-      winRate: ts.length ? wins / ts.length * 100 : 0,
-      total: total,
-      profitFactor: grossLoss > 0 ? grossWin / grossLoss : (grossWin > 0 ? Infinity : 0),
-      avg: ts.length ? total / ts.length : 0,
-      best: best,
-      worst: worst,
-      maxDD: maxDD
-    };
+      positions: o.positions !== undefined ? o.positions : this.positions,
+      bars: o.bars || null,
+      cursorTime: o.cursorTime != null ? o.cursorTime : null,
+      basePeriod: o.basePeriod != null ? o.basePeriod : null,
+      defaultBasisPeriod: o.defaultBasisPeriod != null ? o.defaultBasisPeriod : null,
+      rollingWindow: o.rollingWindow
+    });
   };
 
   /* ------------------------------------------------------------ 绘制 */
@@ -810,6 +860,7 @@
     var self = this;
     var dg = this.digits;
     var cur = this.getCursor();
+    var curTime = this._displayTime();
     this._layer = layer;
     this._btns = {};
     this._levelHits = {};
@@ -832,9 +883,7 @@
 
       this.trades.forEach(function (t) {
         if (fromT !== null && (t.exitTime < fromT - pad || t.entryTime > toT + pad)) return;
-        var ei = self.idxOfTime(t.entryTime);
-        var xi = self.idxOfTime(t.exitTime);
-        if (ei > cur || xi > cur) return;          // 未来成交不显示
+        if (t.entryTime > curTime || t.exitTime > curTime) return;   // 未来成交不显示
         self._paintTrade(ctx, layer, t, dg);
       });
     }
@@ -845,8 +894,7 @@
   };
 
   TradeBook.prototype._paintOrders = function (ctx, layer, dg, cur) {
-    var curBar = this.bars[cur];
-    var curTime = curBar ? curBar.time : 0;
+    var curTime = this._displayTime();
     for (var i = 0; i < this.orders.length; i++) {
       var o = this.orders[i];
       if (o.createdTime && o.createdTime > curTime) continue;   // 还没到挂单时间
@@ -910,6 +958,7 @@
   TradeBook.prototype._paintPositions = function (ctx, layer, dg, cur) {
     var self = this;
     var active = this.activePosition();
+    var curTime = this._displayTime();
     var right = layer.w;
     if (this.getPlotWidth) {
       var pw = this.getPlotWidth();
@@ -921,7 +970,7 @@
     for (var i = 0; i < this.positions.length; i++) {
       var p = this.positions[i];
       var pe = this.idxOfTime(p.entryTime);
-      if (pe < 0 || pe > cur) continue;           // 还没到这个持仓的开仓时间
+      if (pe < 0 || p.entryTime > curTime) continue;   // 还没到这个持仓的开仓时间
       var x1 = layer.xOf(p.entryTime);
       var y = layer.yOf(p.entryPrice);
       if (x1 === null || y === null) continue;
@@ -1007,7 +1056,7 @@
     var pos = this._posById(d.id);
     if (!pos) { this._draft = null; return; }
     var pe = this.idxOfTime(pos.entryTime);
-    if (pe < 0 || pe > cur) return;
+    if (pe < 0 || pos.entryTime > this._displayTime()) return;
     var y = layer.yOf(d.price);
     if (y === null) return;
     var color = d.kind === 'tp' ? TP_COLOR : SL_COLOR;
@@ -1080,8 +1129,7 @@
   /** 返回命中的持仓控件 { kind, id }; 未命中返回 null */
   TradeBook.prototype.hitTestEx = function (x, y) {
     if (!this.positions.length) return null;
-    var curBar = this.bars[this.getCursor()];
-    var curTime = curBar ? curBar.time : 0;
+    var curTime = this._displayTime();
 
     // 标签右侧的 × 取消按钮: 后画的在上层, 倒序命中
     for (var i = this.positions.length - 1; i >= 0; i--) {
@@ -1479,6 +1527,10 @@
         lots: lots,
         contract: p.contract != null ? p.contract : this.contract,
         entryReason: cleanReason(p.entryReason),
+        tags: normalizeTags(p.tags),
+        basisPeriod: p.basisPeriod != null ? p.basisPeriod : null,
+        initialSl: p.initialSl != null && isFinite(Number(p.initialSl)) && Number(p.initialSl) > 0
+          ? Number(p.initialSl) : null,
         sl: sl,
         tp: tp,
         slLots: sl == null ? null : savedLevelLots(p.slLots, lots),
@@ -1501,6 +1553,13 @@
       tr.exitReason = cleanReason(tr.exitReason);
       tr.slReason = cleanReason(tr.slReason) || null;
       tr.tpReason = cleanReason(tr.tpReason) || null;
+      tr.tags = normalizeTags(tr.tags);
+      tr.initialSl = tr.initialSl != null && isFinite(Number(tr.initialSl)) && Number(tr.initialSl) > 0
+        ? Number(tr.initialSl) : null;
+      var risk = Number(tr.initialRisk);
+      tr.initialRisk = isFinite(risk) && risk > 0 ? risk : null;
+      var pnlNum = Number(tr.pnl);
+      tr.rMultiple = tr.initialRisk != null && isFinite(pnlNum) ? pnlNum / tr.initialRisk : null;
     }
     // 清仓后刷新也要接着之前的成交编号, 不能只看未平仓持仓
     for (i = 0; i < restoredTrades.length; i++) {
@@ -1535,6 +1594,7 @@
         order.oco = this.oco;
       }
       order.entryReason = cleanReason(order.entryReason);
+      order.tags = normalizeTags(order.tags);
       order.slReason = order.sl == null ? null : (cleanReason(order.slReason) || null);
       order.tpReason = order.tp == null ? null : (cleanReason(order.tpReason) || null);
     }

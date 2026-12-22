@@ -51,10 +51,12 @@
     return { mid: mid, upper: upper, lower: lower };
   }
 
-  function rsi(bars, n) {
+  function rsiDetail(bars, n) {
     n = n || 14;
     const out = new Array(bars.length).fill(null);
-    if (bars.length <= n) return out;
+    const gains = new Array(bars.length).fill(null);
+    const losses = new Array(bars.length).fill(null);
+    if (bars.length <= n) return { rsi: out, gain: gains, loss: losses };
     let gain = 0;
     let loss = 0;
     for (let i = 1; i <= n; i++) {
@@ -63,6 +65,8 @@
     }
     gain /= n;
     loss /= n;
+    gains[n] = gain;
+    losses[n] = loss;
     out[n] = { time: bars[n].time, value: loss === 0 ? 100 : 100 - 100 / (1 + gain / loss) };
     for (let i = n + 1; i < bars.length; i++) {
       const d = bars[i].close - bars[i - 1].close;
@@ -70,9 +74,15 @@
       const l = d < 0 ? -d : 0;
       gain = (gain * (n - 1) + g) / n;
       loss = (loss * (n - 1) + l) / n;
+      gains[i] = gain;
+      losses[i] = loss;
       out[i] = { time: bars[i].time, value: loss === 0 ? 100 : 100 - 100 / (1 + gain / loss) };
     }
-    return out;
+    return { rsi: out, gain: gains, loss: losses };
+  }
+
+  function rsi(bars, n) {
+    return rsiDetail(bars, n).rsi;
   }
 
   function emaSeries(values, n) {
@@ -88,7 +98,7 @@
     return out;
   }
 
-  function macd(bars, fast, slow, signal) {
+  function macdDetail(bars, fast, slow, signal) {
     fast = fast || 12;
     slow = slow || 26;
     signal = signal || 9;
@@ -110,8 +120,17 @@
         hist[i] = { time: bars[i].time, value: h, color: h >= 0 ? 'rgba(38,166,154,.55)' : 'rgba(239,83,80,.55)' };
       }
     }
-    return { macd: macdLine, signal: sigLine, hist: hist };
+    return { macd: macdLine, signal: sigLine, hist: hist, ef: ef, es: es, dea: dea };
   }
 
-  global.Indicators = { sma: sma, ema: ema, boll: boll, rsi: rsi, macd: macd };
+  function macd(bars, fast, slow, signal) {
+    var d = macdDetail(bars, fast, slow, signal);
+    return { macd: d.macd, signal: d.signal, hist: d.hist };
+  }
+
+  global.Indicators = {
+    sma: sma, ema: ema, boll: boll, rsi: rsi, macd: macd,
+    rsiDetail: rsiDetail, macdDetail: macdDetail,
+    _emaSeries: emaSeries
+  };
 })(window);

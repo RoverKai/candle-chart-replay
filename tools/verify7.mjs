@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 
-const browser = await chromium.launch({ channel: 'msedge' });
+const browser = await chromium.launch({ channel: process.env.CHANNEL || 'msedge' });
 const page = await browser.newPage({ viewport: { width: 1680, height: 950 } });
 const errors = [];
 page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
@@ -90,7 +90,9 @@ const afterPlain = await page.evaluate(() => window.KR.drawLayer.drawings.length
 check('普通拖动不复制', afterPlain === 2, 'count=' + afterPlain);
 
 // ================= 2. 记住播放位置 =================
-const setTo = 5000;
+// 选一个 M15 也有数据的时间点，后面验证切周期保持同一游标时间点
+const totalM5 = await page.evaluate(() => window.KR.state.bars.length);
+const setTo = Math.max(5000, totalM5 - 10000);
 await page.evaluate((i) => window.KR.api.setCursor(i), setTo);
 await page.waitForTimeout(700);   // 等 400ms 防抖落盘
 
@@ -113,15 +115,38 @@ check('刷新后回到原位置', restored.cursor === setTo, `cursor=${restored.
 check('仍处于回放态', restored.cursor < restored.total - 1);
 check('回放角标可见', await page.isVisible('#replayBadge'));
 
-// 位置按周期独立：切到 M15 应该是最新一根
+// 切换周期保持同一游标时间点：M5 -> M15 显示不晚于该时间的 K 线, 切回 M5 回到原来的 K 线
+const t5 = await page.evaluate(() => {
+  const p = window.KR.state.panes[0];
+  return window.KR.state.cursorTime || p.bars[p.cursor].time;
+});
 await page.click('#periodBar button:nth-child(3)');
-await page.waitForTimeout(1800);
-const other = await page.evaluate(() => ({ cursor: window.KR.state.cursor, total: window.KR.state.bars.length }));
-check('其它周期不受影响', other.cursor === other.total - 1, `${other.cursor}/${other.total}`);
+await page.waitForFunction(() => window.KR.state.panes[0].period === 15 &&
+  window.KR.state.panes[0].bars.length > 0, { timeout: 15000 });
+await page.waitForTimeout(400);
+const other = await page.evaluate((t5) => {
+  const p = window.KR.state.panes[0];
+  let expect = -1;
+  for (let i = 0; i < p.bars.length; i++) {
+    if (p.bars[i].time <= t5) expect = i;
+    else break;
+  }
+  return {
+    cursor: window.KR.state.cursor,
+    expect,
+    cursorTime: window.KR.state.cursorTime,
+    badge: !document.getElementById('replayBadge').hidden
+  };
+}, t5);
+check('切到 M15 保持同一回放时间点',
+  other.expect >= 0 && other.cursor === other.expect && other.cursorTime === t5 && other.badge,
+  JSON.stringify(other));
 
-// 切回 M5 应恢复
+// 切回 M5 应回到原来的位置
 await page.click('#periodBar button:nth-child(2)');
-await page.waitForTimeout(1800);
+await page.waitForFunction(() => window.KR.state.panes[0].period === 5 &&
+  window.KR.state.panes[0].bars.length > 0, { timeout: 15000 });
+await page.waitForTimeout(400);
 const back = await page.evaluate(() => window.KR.state.cursor);
 check('切回原周期恢复位置', back === setTo, 'cursor=' + back);
 

@@ -87,7 +87,8 @@ await page.waitForTimeout(800);
 await shot('03-macd.png');
 
 // --- 播放
-await page.click('#btnRewind');
+await page.evaluate(() => { if (document.activeElement) document.activeElement.blur(); });
+await page.keyboard.press('Home');
 await page.waitForTimeout(300);
 const before = await pos();
 await page.click('#btnPlay');

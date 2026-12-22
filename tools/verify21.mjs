@@ -357,6 +357,165 @@ if (hit) {
     JSON.stringify({ tr, low: nextM1 && nextM1.low }));
 }
 
+
+/* ============================================================ 9. PR-Agent 复位回归: 挂单/日期跳转/粗分辨率/最新视图 */
+// 重开干净的一本账, 仍处于 15M + 1M 分辨率
+await page.evaluate(() => { try { window.KR.state.panes[0].book.restore(null); } catch (e) {} });
+await page.evaluate(({ B }) => window.KR.api.setReplayCut(B + 120), { B });
+await page.waitForTimeout(150);
+const closeAtB60 = m1.get(B + 60).close;
+let minLow = Infinity, minK = -1;
+for (let k = 2; k <= 14; k++) {
+  const bar = m1.get(B + k * 60);
+  if (bar && bar.low < minLow) { minLow = bar.low; minK = k; }
+}
+if (minLow < closeAtB60) {
+  const orderRes = await page.evaluate(({ price }) => {
+    const o = window.KR.api.placeOrder('buy_limit', price, 'verify21 挂单');
+    return { count: window.KR.state.panes[0].book.orders.length, o: o && { id: o.id, createdTime: o.createdTime } };
+  }, { price: minLow });
+  await page.click('#btnPrev');           // 回退到 B+1m 截止点 (只剩 M1 B)
+  await page.waitForTimeout(120);
+  await page.click('#btnNext');           // 重新揭示创建挂单的那根 M1, 不应成交
+  await page.waitForTimeout(120);
+  let ord = await page.evaluate(() => ({ orders: window.KR.state.panes[0].book.orders.length, positions: window.KR.state.panes[0].book.positions.length }));
+  check('回退后重放挂单创建当根: 不错误成交',
+    orderRes.count === 1 && ord.orders === 1 && ord.positions === 0, JSON.stringify({ orderRes, ord }));
+  for (let k = 2; k <= minK; k++) {
+    await page.click('#btnNext');
+    await page.waitForTimeout(80);
+  }
+  ord = await page.evaluate(() => ({ orders: window.KR.state.panes[0].book.orders.length, positions: window.KR.state.panes[0].book.positions.length }));
+  check('挂单在后续触及价格的 M1 根成交', ord.orders === 0 && ord.positions === 1, JSON.stringify({ minK, minLow, ord }));
+} else {
+  check('挂单创建当根保护用例数据条件不足', true, 'skip');
+}
+
+// 日期向前跳转需要按跳过的 M1 逐根结算止损
+const jumpData = await page.evaluate(async () => {
+  const base = (await (await fetch('/api/bars?server=' + encodeURIComponent(window.KR.state.serverId) +
+    '&symbol=' + encodeURIComponent(window.KR.state.symbol) + '&period=1')).json()).bars;
+  const m15 = (await (await fetch('/api/bars?server=' + encodeURIComponent(window.KR.state.serverId) +
+    '&symbol=' + encodeURIComponent(window.KR.state.symbol) + '&period=15')).json()).bars;
+  const dayOf = (t) => new Date(t * 1000).toISOString().slice(0, 10);
+  function dayStart(d) { return Math.floor(new Date(d + 'T00:00:00Z').getTime() / 1000); }
+  const days = [...new Set(base.map((b) => dayOf(b[0])))];
+  for (let di = days.length - 2; di >= 0; di--) {
+    const D = days[di], D2 = days[di + 1];
+    const d0 = dayStart(D), d1 = dayStart(D2);
+    if (d1 - d0 !== 86400) continue;
+    const target = m15.find((b) => b[0] >= d1);
+    if (!target) continue;
+    const barsBefore = base.filter((b) => b[0] >= d0 + 3600 && b[0] < d1 - 3600);
+    for (let j = barsBefore.length - 1; j >= Math.max(0, barsBefore.length - 60); j--) {
+      const t0 = barsBefore[j][0], close = barsBefore[j][4];
+      let low = Infinity, lowTime = 0;
+      for (const b of base) {
+        if (b[0] <= t0) continue;
+        if (b[0] > target[0]) break;
+        if (b[4] < low) { low = b[4]; lowTime = b[0]; }
+      }
+      if (low < close - 0.05) {
+        return { D2, t0, close, sl: low, lowTime, target: target[0], cut: target[0] + 60 };
+      }
+    }
+  }
+  return null;
+});
+if (jumpData) {
+  await page.evaluate(() => { try { window.KR.state.panes[0].book.restore(null); } catch (e) {} });
+  await page.evaluate(({ t0 }) => window.KR.api.setReplayCut(t0 + 60), { t0: jumpData.t0 });
+  await page.waitForTimeout(150);
+  await page.evaluate(({ sl }) => {
+    window.KR.api.open(1, 'verify21 日期跳转入场');
+    const b = window.KR.state.panes[0].book;
+    const pos = b.activePosition();
+    if (pos) window.KR.api.setLevel(pos.id, 'sl', sl, pos.lots, 'verify21 跳转止损');
+  }, { sl: jumpData.sl });
+  await page.waitForTimeout(120);
+  await page.fill('#jumpDate', jumpData.D2);
+  await page.click('#btnJump');
+  await page.waitForTimeout(300);
+  const tr = await page.evaluate(() => {
+    const b = window.KR.state.panes[0].book;
+    return { positions: b.positions.length, trades: b.trades.map((t) => ({ exitTime: t.exitTime, exitPrice: t.exitPrice, reason: t.reason })), cut: window.KR.state.replayCut };
+  });
+  check('显式模式日期向前跳转: 跳过的 M1 区间补结算止损',
+    tr.positions === 0 && tr.trades.length === 1 && tr.trades[0].exitTime === jumpData.lowTime &&
+    tr.trades[0].exitPrice === jumpData.sl && tr.trades[0].reason === '止损' && tr.cut === jumpData.cut,
+    JSON.stringify({ jumpData, tr }));
+} else {
+  check('日期跳转结算用例数据条件不足', true, 'skip');
+}
+
+// 粗分辨率 + 细图表: 切回跟随图表不跳回桶起点; 进度条范围不包含基础源之前的历史
+await page.evaluate(() => { try { window.KR.state.panes[0].book.restore(null); } catch (e) {} });
+await switchPeriod(1);
+await page.selectOption('#playResolutionSelect', '15');
+await page.waitForFunction(() => window.KR.api.getResolution() === 15, { timeout: 15000 });
+await page.waitForTimeout(200);
+await page.evaluate(({ B }) => window.KR.api.setReplayCut(B + 15 * 60), { B });
+await page.waitForTimeout(150);
+let coarse = await page.evaluate(({ B }) => {
+  const vb = window.KR.api.viewBars();
+  return { last: vb[vb.length - 1].time, cut: window.KR.state.replayCut };
+}, { B });
+const expectedLastRevealed = B + 14 * 60;
+check('1M 图表 + 15M 分辨率: 已揭示到 B+14m',
+  coarse.cut === B + 15 * 60 && coarse.last === expectedLastRevealed, JSON.stringify(coarse));
+await page.selectOption('#playResolutionSelect', 'auto');
+await page.waitForTimeout(300);
+coarse = await page.evaluate(() => {
+  const p = window.KR.state.panes[0];
+  return { period: p.period, cursor: p.cursor, last: p.bars[p.cursor] ? p.bars[p.cursor].time : null, time: document.getElementById('barTime').textContent };
+});
+check('从粗分辨率切回跟随图表: 游标落在最后已揭示的 M1 而非桶起点',
+  coarse.period === 1 && coarse.last === expectedLastRevealed, JSON.stringify(coarse));
+
+await page.selectOption('#playResolutionSelect', '1');
+await page.waitForFunction(() => window.KR.api.getResolution() === 1, { timeout: 15000 });
+await page.waitForTimeout(200);
+await page.evaluate(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })); });
+await page.waitForTimeout(250);
+const boundsCheck = await page.evaluate(async () => {
+  const base = (await (await fetch('/api/bars?server=' + encodeURIComponent(window.KR.state.serverId) +
+    '&symbol=' + encodeURIComponent(window.KR.state.symbol) + '&period=1')).json()).bars;
+  const m = /^([\d,]+)\s*\/\s*([\d,]+)/.exec(document.getElementById('barPos').textContent) || [];
+  const expected = Math.ceil(((base[base.length - 1][0] + 60) - (base[0][0] + 60)) / 60) + 1;
+  return {
+    pos: document.getElementById('barPos').textContent,
+    total: m[2] ? parseInt(m[2].replace(/,/g, ''), 10) : null,
+    baseFirst: base[0][0], baseLen: base.length, expected
+  };
+});
+check('显式回放范围以基础源覆盖区间为准, 不包含基础源之前的历史步',
+  boundsCheck.total != null && Math.abs(boundsCheck.total - boundsCheck.expected) <= 1,
+  JSON.stringify(boundsCheck));
+
+// 最新完整视图开仓: 市场时间取基础源最后已揭示 K 线, 并记录 basisPeriod
+await switchPeriod(15);
+await page.evaluate(() => { try { window.KR.state.panes[0].book.restore(null); } catch (e) {} });
+await page.click('#btnShowAll');
+await page.waitForTimeout(250);
+const latestOpen = await page.evaluate(async () => {
+  const base = (await (await fetch('/api/bars?server=' + encodeURIComponent(window.KR.state.serverId) +
+    '&symbol=' + encodeURIComponent(window.KR.state.symbol) + '&period=1')).json()).bars;
+  window.KR.api.open(1, 'verify21 最新视图');
+  const p = window.KR.state.panes[0];
+  const pos = p.book.activePosition();
+  const nativeLast = p.bars[p.bars.length - 1];
+  const exLast = base[base.length - 1][0];
+  const expectTime = (exLast > nativeLast.time && exLast < nativeLast.time + p.period * 60) ? exLast : nativeLast.time;
+  return {
+    entryTime: pos && pos.entryTime, entryPrice: pos && pos.entryPrice,
+    basisPeriod: pos && pos.basisPeriod, expectTime, nativeLastTime: nativeLast.time,
+    nativeLastClose: nativeLast.close, exLast
+  };
+});
+check('最新视图开仓: entryTime 使用基础源最后 K 线时间且标记 basisPeriod',
+  latestOpen.entryTime === latestOpen.expectTime && latestOpen.basisPeriod === 1 &&
+  latestOpen.entryPrice === latestOpen.nativeLastClose, JSON.stringify(latestOpen));
+
 console.log('通过:');
 ok.forEach((x) => console.log('  ✓ ' + x));
 if (bad.length) {

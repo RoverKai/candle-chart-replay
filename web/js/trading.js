@@ -89,6 +89,7 @@
     this.onUpdate = opts.onUpdate || function () {};
     this.onHint = opts.onHint || function () {};
     this.onEditLevel = opts.onEditLevel || function () {};
+    this.getBasisPeriod = opts.getBasisPeriod || null;
 
     this.symbol = '';
     this.digits = 2;
@@ -411,6 +412,8 @@
       contract: opts.contract != null ? opts.contract : this.contract,
       entryReason: cleanReason(opts.entryReason),
       tags: normalizeTags(opts.tags),
+      basisPeriod: opts.basisPeriod != null ? opts.basisPeriod
+        : (this.getBasisPeriod ? this.getBasisPeriod() : null),
       initialSl: null,
       sl: opts.sl != null ? opts.sl : null,
       tp: opts.tp != null ? opts.tp : null,
@@ -587,7 +590,8 @@
       tpReason: opts.tp != null ? tpReason : null,
       oco: opts.oco != null ? !!opts.oco : this.oco,
       createdTime: this.market ? this.market.time
-        : (this.bars[this.getCursor()] ? this.bars[this.getCursor()].time : 0)
+        : (this.bars[this.getCursor()] ? this.bars[this.getCursor()].time : 0),
+      basisPeriod: this.getBasisPeriod ? this.getBasisPeriod() : null
     };
     this.orders.push(order);
     this.onHint('已挂 ' + ORDER_LABEL[type] + ' @ ' + price.toFixed(this.digits));
@@ -621,6 +625,7 @@
     var msgs = [];
     for (var i = 0; i < this.orders.length; i++) {
       var o = this.orders[i];
+      if (o.createdTime && bar.time <= o.createdTime) { rest.push(o); continue; }
       var fill = null;
       if (o.type === 'buy_limit') {
         if (bar.low <= o.price) fill = Math.min(o.price, bar.open);
@@ -638,7 +643,8 @@
 
       var pos = this._newPosition(ORDER_DIR[o.type], bar.time, fill, {
         id: o.id, lots: o.lots, contract: o.contract, entryReason: o.entryReason,
-        tags: o.tags, sl: o.sl, tp: o.tp, slReason: o.slReason, tpReason: o.tpReason
+        tags: o.tags, basisPeriod: o.basisPeriod,
+        sl: o.sl, tp: o.tp, slReason: o.slReason, tpReason: o.tpReason
       });
       this._captureInitialSl(pos, pos.sl);
       this.positions.push(pos);
@@ -693,6 +699,7 @@
       initialRisk: risk,
       rMultiple: risk > 0 ? pnl / risk : null,
       tags: normalizeTags(pos.tags),
+      basisPeriod: pos.basisPeriod != null ? pos.basisPeriod : null,
       reason: reason,
       exitReason: cleanReason(exitReason),
       pnl: pnl
@@ -1519,6 +1526,7 @@
         contract: p.contract != null ? p.contract : this.contract,
         entryReason: cleanReason(p.entryReason),
         tags: normalizeTags(p.tags),
+        basisPeriod: p.basisPeriod != null ? p.basisPeriod : null,
         initialSl: p.initialSl != null && isFinite(Number(p.initialSl)) && Number(p.initialSl) > 0
           ? Number(p.initialSl) : null,
         sl: sl,

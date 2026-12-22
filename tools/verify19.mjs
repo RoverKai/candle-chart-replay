@@ -96,8 +96,12 @@ check('回撤时间结构：最大回撤 episode / 恢复 / 水下',
   dd.maxDDEpisode && near(dd.maxDDEpisode.drawdown, 10) &&
   dd.maxDDEpisode.durationTrades === 3 && near(dd.maxDDEpisode.durationSec, 89400) &&
   dd.maxDDEpisode.recoveryIdx === 4 &&
+  dd.maxDDEpisode.troughTime != null && dd.maxDDEpisode.recoverySec != null &&
+  near(dd.maxDDEpisode.recoverySec, dd.maxDDEpisode.endTime - dd.maxDDEpisode.troughTime) &&
+  dd.maxDDEpisode.recoverySec < dd.maxDDEpisode.durationSec &&
   dd.longestUnderwater && near(dd.longestUnderwater.durationSec, 199920) &&
   dd.longestUnderwater.durationTrades === 2 && dd.longestUnderwater.recoveryIdx === null &&
+  dd.longestUnderwater.recoverySec === null &&
   dd.underwater === true && near(dd.currentUnderwaterSec, 199920),
   JSON.stringify(dd));
 

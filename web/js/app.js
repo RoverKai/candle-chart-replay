@@ -302,6 +302,11 @@
       },
       getPlotWidth: function () { try { return chart.timeScale().width(); } catch (e) { return 0; } },
       getPriceAt: function (y) { return candle.coordinateToPrice(y); },
+      getBasisPeriod: function () {
+        if (!isExplicitMode()) return pane.period;
+        var b = baseBarsNow();
+        return b ? b.period : pane.period;
+      },
       onUpdate: function () {
         if (pane.index === state.activeIndex) renderTradePanel();
         if (statsCtx && statsCtx.pane === pane) renderStatsDialog();
@@ -454,6 +459,7 @@
       pane.drawLayer.setDigits(res.digits);
 
       pane.ind = {};
+      pane._indAux = {};
       computeIndicators(pane);
       paneBuildSeries(pane);
       paneApplyAll(pane, true);
@@ -588,21 +594,27 @@
     }
     var t = b.time;
     if (state.replayActive) {
-      var base = baseBarsNow();
-      if (base) {
-        var lo = 0, hi = base.bars.length, ans = null;
-        while (lo < hi) {
-          var mid = (lo + hi) >> 1;
-          if (base.bars[mid].time + base.period * 60 <= state.replayCut) {
-            ans = base.bars[mid]; lo = mid + 1;
-          } else hi = mid;
-        }
-        t = ans ? ans.time : window.ReplayEngine.activeStepTime(state.replayCut, state.playResolution);
-      } else {
-        t = window.ReplayEngine.activeStepTime(state.replayCut, state.playResolution);
-      }
+      t = lastRevealedBaseTime(state.replayCut) ||
+        window.ReplayEngine.activeStepTime(state.replayCut, state.playResolution);
+    } else {
+      var exBase = baseBarsNow();
+      var exLast = (exBase && exBase.bars.length) ? exBase.bars[exBase.bars.length - 1].time : 0;
+      if (exLast > b.time && exLast < b.time + pane.period * 60) t = exLast;
     }
     if (pane.book.setMarket) pane.book.setMarket({ time: t, close: b.close, bar: b });
+  }
+
+  /** 返回截止到 cut 时最后已揭示的基础源 K 线开盘时间; 无基础源/尚无数据返回 0 */
+  function lastRevealedBaseTime(cut) {
+    var base = baseBarsNow();
+    if (!base || !base.bars.length || !cut) return 0;
+    var step = base.period * 60;
+    var lo = 0, hi = base.bars.length, ans = -1;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (base.bars[mid].time + step <= cut) { ans = mid; lo = mid + 1; } else hi = mid;
+    }
+    return ans >= 0 ? base.bars[ans].time : 0;
   }
 
   function explicitBounds() {
@@ -613,12 +625,13 @@
     if (base) {
       firstT = base.bars[0].time;
       lastEnd = base.bars[base.bars.length - 1].time + base.period * 60;
+    } else {
+      state.panes.forEach(function (p) {
+        if (!p.bars.length) return;
+        firstT = Math.min(firstT, p.bars[0].time);
+        lastEnd = Math.max(lastEnd, p.bars[p.bars.length - 1].time + p.period * 60);
+      });
     }
-    state.panes.forEach(function (p) {
-      if (!p.bars.length) return;
-      firstT = Math.min(firstT, p.bars[0].time);
-      if (!base) lastEnd = Math.max(lastEnd, p.bars[p.bars.length - 1].time + p.period * 60);
-    });
     if (!isFinite(firstT) || !isFinite(lastEnd)) return { minCut: 0, maxCut: 0, latestEnd: 0, step: step };
     var firstEnd = firstT + (base ? base.period * 60 : step);
     var minCut = Math.ceil(firstEnd / step) * step;
@@ -638,13 +651,16 @@
       var newLen = nextBars.length;
       pane.viewBars = nextBars;
       pane.cursor = newLen - 1;
-      pane.ind = {};
-      computeIndicators(pane);
       var canInc = !(opts && opts.full) && prevView && prevCount > 0 &&
         newLen >= prevCount && newLen - prevCount <= 64 &&
         prevView[prevCount - 1] && nextBars[prevCount - 1] &&
         prevView[prevCount - 1].time === nextBars[prevCount - 1].time &&
         prevView[0] && nextBars[0] && prevView[0].time === nextBars[0].time;
+      if (!(canInc && updateExplicitIndicators(pane, prevCount, newLen))) {
+        pane.ind = {};
+        pane._indAux = {};
+        computeIndicators(pane);
+      }
       if (canInc) {
         paneUpdateAt(pane, prevCount - 1);
         for (var idx = prevCount; idx < newLen; idx++) paneUpdateAt(pane, idx);
@@ -677,9 +693,16 @@
       if (base) {
         var step = base.period * 60;
         var revealed = [];
-        for (var i = 0; i < base.bars.length; i++) {
+        // 二分定位新揭示区间起点, 避免每步线性扫描全部基础 K 线
+        var lo = 0, hi = base.bars.length;
+        while (lo < hi) {
+          var mid = (lo + hi) >> 1;
+          if (base.bars[mid].time + step > oldCut) hi = mid; else lo = mid + 1;
+        }
+        for (var i = lo; i < base.bars.length; i++) {
           var b = base.bars[i];
-          if (b.time + step > oldCut && b.time + step <= cut) revealed.push(b);
+          if (b.time + step > cut) break;
+          revealed.push(b);
         }
         if (revealed.length) {
           state.panes.forEach(function (p) {
@@ -782,6 +805,7 @@
       pane._renderedCount = 0;
       pane.cursor = pane.bars.length - 1;
       pane.ind = {};
+      pane._indAux = {};
       if (pane.cursor >= 0) computeIndicators(pane);
       paneApplyAll(pane, true);
       if (pane.book && pane.book.setMarket) pane.book.setMarket(null);
@@ -811,7 +835,7 @@
       syncResolutionSelect();
       if (wasActive && oldCut > 0) {
         var d = driverPane();
-        var t = window.ReplayEngine.activeStepTime(oldCut, oldRes);
+        var t = lastRevealedBaseTime(oldCut) || window.ReplayEngine.activeStepTime(oldCut, oldRes);
         state.startTime = state.startTime || 0;
         state.autoCut = oldCut;
         applyCursorTime(t);
@@ -970,6 +994,7 @@
   function computeIndicators(pane, keys) {
     var b = viewBarsOf(pane);
     var ind = pane.ind || (pane.ind = {});
+    var aux = pane._indAux || (pane._indAux = {});
     (keys || enabledIndicatorKeys()).forEach(function (key) {
       if (ind[key]) return;
       if (key === 'ma5') ind.ma5 = Indicators.sma(b, 5);
@@ -978,9 +1003,125 @@
       else if (key === 'ma60') ind.ma60 = Indicators.sma(b, 60);
       else if (key === 'ema20') ind.ema20 = Indicators.ema(b, 20);
       else if (key === 'boll') ind.boll = Indicators.boll(b, 20, 2);
-      else if (key === 'macd') ind.macd = Indicators.macd(b, 12, 26, 9);
-      else if (key === 'rsi') ind.rsi = Indicators.rsi(b, 14);
+      else if (key === 'macd') {
+        if (Indicators.macdDetail) {
+          var md = Indicators.macdDetail(b, 12, 26, 9);
+          ind.macd = { macd: md.macd, signal: md.signal, hist: md.hist };
+          aux.macd = { ef: md.ef, es: md.es, dea: md.dea };
+        } else ind.macd = Indicators.macd(b, 12, 26, 9);
+      }
+      else if (key === 'rsi') {
+        if (Indicators.rsiDetail) {
+          var rd = Indicators.rsiDetail(b, 14);
+          ind.rsi = rd.rsi;
+          aux.rsi = { gain: rd.gain, loss: rd.loss };
+        } else ind.rsi = Indicators.rsi(b, 14);
+      }
     });
+  }
+
+  /** 显式分辨率回放: 只更新指标尾部变化, 避免每步对整段可见历史全量重算 */
+  function updateExplicitIndicators(pane, prevCount, newLen) {
+    if (!pane.ind || !pane._indAux) return false;
+    var keys = enabledIndicatorKeys();
+    for (var ki = 0; ki < keys.length; ki++) {
+      if (!pane.ind[keys[ki]]) return false;
+      if (keys[ki] === 'macd' && !pane._indAux.macd) return false;
+      if (keys[ki] === 'rsi' && !pane._indAux.rsi) return false;
+    }
+    var vb = viewBarsOf(pane);
+    var start = Math.max(0, prevCount - 1);
+    function trimTo(arr, len) { if (!arr) return; if (arr.length > len) arr.length = len; }
+
+    keys.forEach(function (key) {
+      var k, j;
+      if (key === 'ma5' || key === 'ma10' || key === 'ma20' || key === 'ma60') {
+        var n = parseInt(key.slice(2), 10);
+        var arr = pane.ind[key];
+        trimTo(arr, start);
+        for (k = start; k < newLen; k++) {
+          if (k < n - 1) { arr[k] = null; continue; }
+          var sum = 0;
+          for (j = k - n + 1; j <= k; j++) sum += vb[j].close;
+          arr[k] = { time: vb[k].time, value: sum / n };
+        }
+      } else if (key === 'ema20') {
+        var emaArr = pane.ind.ema20;
+        trimTo(emaArr, start);
+        var ek = 2 / 21;
+        for (k = start; k < newLen; k++) {
+          if (k < 19) { emaArr[k] = null; continue; }
+          var ev;
+          if (k === 19) {
+            var esum = 0;
+            for (j = 0; j < 20; j++) esum += vb[j].close;
+            ev = esum / 20;
+          } else {
+            ev = vb[k].close * ek + emaArr[k - 1].value * (1 - ek);
+          }
+          emaArr[k] = { time: vb[k].time, value: ev };
+        }
+      } else if (key === 'boll') {
+        var bo = pane.ind.boll;
+        trimTo(bo.mid, start); trimTo(bo.upper, start); trimTo(bo.lower, start);
+        for (k = start; k < newLen; k++) {
+          if (k < 19) { bo.mid[k] = null; bo.upper[k] = null; bo.lower[k] = null; continue; }
+          var bsum = 0;
+          for (j = k - 19; j <= k; j++) bsum += vb[j].close;
+          var m = bsum / 20, varSum = 0;
+          for (j = k - 19; j <= k; j++) { var bd = vb[j].close - m; varSum += bd * bd; }
+          var sd = Math.sqrt(varSum / 20);
+          bo.mid[k] = { time: vb[k].time, value: m };
+          bo.upper[k] = { time: vb[k].time, value: m + 2 * sd };
+          bo.lower[k] = { time: vb[k].time, value: m - 2 * sd };
+        }
+      } else if (key === 'macd') {
+        var aux = pane._indAux.macd;
+        var mo = pane.ind.macd;
+        trimTo(mo.macd, start); trimTo(mo.signal, start); trimTo(mo.hist, start);
+        trimTo(aux.ef, start); trimTo(aux.es, start); trimTo(aux.dea, start);
+        var kf = 2 / 13, ks = 2 / 27, kg = 2 / 10;
+        for (k = start; k < newLen; k++) {
+          var close = vb[k].close;
+          var ef = k === 0 ? close : close * kf + aux.ef[k - 1] * (1 - kf);
+          var es2 = k === 0 ? close : close * ks + aux.es[k - 1] * (1 - ks);
+          var dif = ef - es2;
+          var dea = k === 0 ? dif : dif * kg + aux.dea[k - 1] * (1 - kg);
+          aux.ef[k] = ef; aux.es[k] = es2; aux.dea[k] = dea;
+          mo.macd[k] = { time: vb[k].time, value: dif };
+          mo.signal[k] = { time: vb[k].time, value: dea };
+          var hv = (dif - dea) * 2;
+          mo.hist[k] = {
+            time: vb[k].time, value: hv,
+            color: hv >= 0 ? 'rgba(38,166,154,.55)' : 'rgba(239,83,80,.55)'
+          };
+        }
+      } else if (key === 'rsi') {
+        var ra = pane._indAux.rsi;
+        var rsiArr = pane.ind.rsi;
+        trimTo(rsiArr, start); trimTo(ra.gain, start); trimTo(ra.loss, start);
+        var rn = 14;
+        for (k = start; k < newLen; k++) {
+          if (k < rn) { rsiArr[k] = null; ra.gain[k] = null; ra.loss[k] = null; continue; }
+          var g, l;
+          if (k === rn) {
+            g = 0; l = 0;
+            for (j = 1; j <= rn; j++) {
+              var rd0 = vb[j].close - vb[j - 1].close;
+              if (rd0 >= 0) g += rd0; else l -= rd0;
+            }
+            g /= rn; l /= rn;
+          } else {
+            var rd1 = vb[k].close - vb[k - 1].close;
+            g = (ra.gain[k - 1] * (rn - 1) + (rd1 > 0 ? rd1 : 0)) / rn;
+            l = (ra.loss[k - 1] * (rn - 1) + (rd1 < 0 ? -rd1 : 0)) / rn;
+          }
+          ra.gain[k] = g; ra.loss[k] = l;
+          rsiArr[k] = { time: vb[k].time, value: l === 0 ? 100 : 100 - 100 / (1 + g / l) };
+        }
+      }
+    });
+    return true;
   }
 
   function applyVolumeVisibility(pane) {
@@ -2934,7 +3075,19 @@
       ordersBox.innerHTML = '';
     }
 
-    var s = book.stats();
+    // 紧凑统计只依赖已平仓记录; 回放每步重绘面板时复用缓存, 不重复计算全部进阶指标
+    var compactSum = 0;
+    for (var ti = 0; ti < book.trades.length; ti++) compactSum += Number(book.trades[ti].pnl) || 0;
+    var compactLast = book.trades.length ? book.trades[book.trades.length - 1] : null;
+    var compactSig = book.trades.length + ':' + compactSum + ':' +
+      (compactLast ? compactLast.id + ':' + compactLast.exitTime : '');
+    var s;
+    if (pane._compactStats && pane._compactStats.sig === compactSig) {
+      s = pane._compactStats.data;
+    } else {
+      s = book.stats();
+      pane._compactStats = { sig: compactSig, data: s };
+    }
     var statsBox = $('statsBlock');
     statsBox.title = '分批止盈/止损每触发一次按一条平仓成交统计';
     var openStatsBtn = '<button class="tp-link" id="btnOpenStats" type="button" title="查看完整回测统计">详细统计</button>';
@@ -3331,8 +3484,32 @@
       '<td>' + fmtRatio(g.payoffRatio) + '</td></tr>';
   }
 
+  /** 统计用 K 线基准: 显式模式且全部持仓/成交都来自基础周期时用基础源,
+      其余(自动模式/混合来源)沿用当前窗格原生 K 线, 避免混用时间基准 */
+  function statsContextForPane(pane) {
+    var bar = visibleBar(pane);
+    var base = baseBarsNow();
+    if (!isExplicitMode() || !base || !pane.book) {
+      return { bars: pane.bars, time: bar ? bar.time : null, base: false };
+    }
+    var recs = pane.book.trades.concat(pane.book.positions);
+    var useBase = true;
+    for (var i = 0; i < recs.length; i++) {
+      var bp = recs[i].basisPeriod != null ? Number(recs[i].basisPeriod) : pane.period;
+      if (bp !== base.period) { useBase = false; break; }
+    }
+    if (useBase) {
+      var t = state.replayActive
+        ? lastRevealedBaseTime(state.replayCut)
+        : base.bars[base.bars.length - 1].time;
+      return { bars: base.bars, time: t || (bar ? bar.time : null), base: true };
+    }
+    return { bars: pane.bars, time: bar ? bar.time : null, base: false };
+  }
+
   function statsDataKey(pane) {
     var b = pane.book;
+    var sctx = statsContextForPane(pane);
     var sumPnl = 0;
     for (var i = 0; i < b.trades.length; i++) sumPnl += Number(b.trades[i].pnl) || 0;
     var last = b.trades.length ? b.trades[b.trades.length - 1] : null;
@@ -3347,6 +3524,7 @@
       last ? last.id : '', last ? last.exitTime : '', last ? (last.tags || []).join('|') : '',
       posParts, pane.bars.length, lastBar ? lastBar.time : 0,
       bar ? bar.time : null, bar ? bar.close : null,
+      sctx.base ? 1 : 0, sctx.bars.length, sctx.time,
       state.playResolution, state.replayCut, statsCapital
     ]);
   }
@@ -3354,16 +3532,11 @@
   function getStatsData(pane) {
     var key = statsDataKey(pane);
     if (statsCtx && statsCtx.cache && statsCtx.cacheKey === key) return statsCtx.cache;
-    var bar = visibleBar(pane);
-    var base = baseBarsNow();
-    var statBars = (isExplicitMode() && base) ? base.bars : pane.bars;
-    var statTime = isExplicitMode() && state.replayActive
-      ? window.ReplayEngine.activeStepTime(state.replayCut, state.playResolution)
-      : (bar ? bar.time : null);
+    var sctx = statsContextForPane(pane);
     var s = pane.book.stats({
       capital: statsCapital,
-      bars: statBars,
-      cursorTime: statTime
+      bars: sctx.bars,
+      cursorTime: sctx.time
     });
     var sim = window.TradeStats && TradeStats.simulate
       ? TradeStats.simulate(pane.book.trades, { iterations: 500 })
@@ -3591,7 +3764,7 @@
     var ddKv = [
       statsKv('最大回撤', (s.maxDD > 0 ? '-' : '') + s.maxDD.toFixed(2), s.maxDD > 0 ? 'down' : ''),
       statsKv('最大回撤持续', epDur),
-      statsKv('最大回撤恢复', ep ? (ep.recoveryIdx != null ? fmtDuration(ep.durationSec) : '未恢复') : '—'),
+      statsKv('最大回撤恢复', ep ? (ep.recoveryIdx != null && ep.recoverySec != null ? fmtDuration(ep.recoverySec) : '未恢复') : '—'),
       statsKv('最长水下时间', dds.longestUnderwater
         ? fmtDuration(dds.longestUnderwater.durationSec) + ' / ' + dds.longestUnderwater.durationTrades + ' 笔'
         : '—'),
@@ -4680,6 +4853,7 @@
     // 新打开的指标可能是第一次用到, 先把缺失的算出来再建 series
     var keys = enabledIndicatorKeys();
     state.panes.forEach(function (p) {
+      if (isExplicitMode()) { p.ind = {}; p._indAux = {}; }
       computeIndicators(p, keys);
       var r = null;
       try { r = p.chart.timeScale().getVisibleLogicalRange(); } catch (e) { }
@@ -4768,7 +4942,8 @@
       var bounds = explicitBounds();
       if (cut > bounds.maxCut) cut = bounds.maxCut;
       if (cut < bounds.minCut) cut = bounds.minCut;
-      applyExplicitCut(cut, { reveal: false });
+      var oldCut = state.replayActive ? state.replayCut : 0;
+      applyExplicitCut(cut, { reveal: oldCut > 0 && cut > oldCut });
       return;
     }
     var idx = nearestIndex(d, ts);
@@ -4829,9 +5004,9 @@
     var p = activePane();
     if (!p || !p.book || !p.book.trades.length) { hint('还没有平仓记录'); return; }
     var head = '开仓时间,方向,开仓价,手数,入场理由,平仓时间,平仓价,平仓原因,平仓理由,止损价,止损理由,止盈价,止盈理由,盈亏,标签,初始止损,初始风险,R倍数,MFE,MAE';
-    var exportBase = baseBarsNow();
+    var exportCtx = statsContextForPane(p);
     var enriched = window.TradeStats && TradeStats.enrichTrades
-      ? TradeStats.enrichTrades(p.book.trades, { bars: (isExplicitMode() && exportBase) ? exportBase.bars : p.bars }) : [];
+      ? TradeStats.enrichTrades(p.book.trades, { bars: exportCtx.bars }) : [];
     var lines = p.book.trades.map(function (t, i) {
       var e = enriched[i] || {};
       return [

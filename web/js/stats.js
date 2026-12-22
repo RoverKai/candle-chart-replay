@@ -412,11 +412,13 @@
         if (!cur) {
           cur = {
             peakIdx: peakIdx, peakTime: peakTime, troughIdx: i,
+            troughTime: time,
             drawdown: dd, startEquity: peak
           };
         } else if (dd > cur.drawdown) {
           cur.drawdown = dd;
           cur.troughIdx = i;
+          cur.troughTime = time;
         }
       } else {
         if (cur) {
@@ -424,6 +426,7 @@
           cur.endTime = time;
           cur.durationTrades = i - cur.peakIdx;
           cur.durationSec = Math.max(0, time - cur.peakTime);
+          cur.recoverySec = Math.max(0, time - cur.troughTime);
           episodes.push(cur);
           cur = null;
         }
@@ -437,6 +440,7 @@
       cur.endTime = list[list.length - 1].exitTime;
       cur.durationTrades = list.length - cur.peakIdx;
       cur.durationSec = Math.max(0, cur.endTime - cur.peakTime);
+      cur.recoverySec = null;          // 尚未恢复
       episodes.push(cur);
     }
     var maxEp = null, longEp = null;

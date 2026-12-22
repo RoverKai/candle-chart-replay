@@ -619,6 +619,18 @@
     return ans >= 0 ? base.bars[ans].time : 0;
   }
 
+  /** 窗格中最后一根在 cut 之前已完整结束的原生 K 线开盘时间 */
+  function lastCompleteBarTime(pane, cut) {
+    if (!pane || !pane.bars.length) return 0;
+    var step = pane.period * 60;
+    var lo = 0, hi = pane.bars.length, ans = -1;
+    while (lo < hi) {
+      var mid = (lo + hi) >> 1;
+      if (pane.bars[mid].time + step <= cut) { ans = mid; lo = mid + 1; } else hi = mid;
+    }
+    return ans >= 0 ? pane.bars[ans].time : 0;
+  }
+
   function explicitBounds() {
     var R = state.playResolution;
     var step = R * 60;
@@ -642,6 +654,14 @@
     return { minCut: minCut, maxCut: maxCut, latestEnd: lastEnd, step: step };
   }
 
+  function clampExplicitCut(cut) {
+    var b = explicitBounds();
+    if (!b.maxCut) return cut;
+    if (cut < b.minCut) return b.minCut;
+    if (cut > b.maxCut) return b.maxCut;
+    return cut;
+  }
+
   function refreshExplicitPanes(opts) {
     if (!isExplicitMode()) return;
     state.panes.forEach(function (pane) {
@@ -654,7 +674,7 @@
       pane.viewBars = nextBars;
       pane.cursor = newLen - 1;
       var canInc = !(opts && opts.full) && prevView && prevCount > 0 &&
-        newLen >= prevCount && newLen - prevCount <= 64 &&
+        newLen >= prevCount && newLen - prevCount <= 2000 &&
         prevView[prevCount - 1] && nextBars[prevCount - 1] &&
         prevView[prevCount - 1].time === nextBars[prevCount - 1].time &&
         prevView[0] && nextBars[0] && prevView[0].time === nextBars[0].time;
@@ -775,6 +795,7 @@
     if (!data) return false;
     var cut = Number(data.cut);
     if (data.replay && isFinite(cut) && cut > 0) {
+      cut = clampExplicitCut(cut);
       state.replayActive = true;
       state.replayCut = cut;
       if (data.start) state.startTime = data.start;
@@ -785,7 +806,7 @@
     var cur = Number(data.cursor);
     if (isFinite(cur) && cur > 0) {
       state.replayActive = true;
-      state.replayCut = cur + (baseBarsNow() ? baseBarsNow().period * 60 : 60);
+      state.replayCut = clampExplicitCut(cur + (baseBarsNow() ? baseBarsNow().period * 60 : 60));
       if (data.start) state.startTime = data.start;
       return true;
     }
@@ -837,7 +858,8 @@
       syncResolutionSelect();
       if (wasActive && oldCut > 0) {
         var d = driverPane();
-        var t = lastRevealedBaseTime(oldCut) || window.ReplayEngine.activeStepTime(oldCut, oldRes);
+        var t = lastCompleteBarTime(d, oldCut) ||
+          lastRevealedBaseTime(oldCut) || window.ReplayEngine.activeStepTime(oldCut, oldRes);
         state.startTime = state.startTime || 0;
         state.autoCut = oldCut;
         applyCursorTime(t);
@@ -875,6 +897,7 @@
       state.playResolution = R;
       savePlayResolution();
       if (wasReplay && cut > 0) {
+        cut = clampExplicitCut(cut);
         state.replayActive = true;
         state.replayCut = cut;
       } else {
@@ -3486,8 +3509,8 @@
       '<td>' + fmtRatio(g.payoffRatio) + '</td></tr>';
   }
 
-  /** 统计用 K 线基准: 已加载基础源时统一使用基础源 + 成交来源周期换算,
-      自动/显式/混合来源记录都能按同一时间基准计算; 无基础源时沿用当前窗格原生 K 线 */
+  /** 统计用 K 线基准: 已加载基础源且覆盖全部持仓/成交区间时统一使用基础源,
+      成交按 basisPeriod 换算; 基础源未覆盖(较早历史/无数据)时回退当前窗格原生 K 线 */
   function statsContextForPane(pane) {
     var bar = visibleBar(pane);
     var base = baseBarsNow();
@@ -3497,7 +3520,25 @@
     var t = 0;
     if (state.replayActive && isExplicitMode()) t = lastRevealedBaseTime(state.replayCut);
     else if (bar) t = lastRevealedBaseTime(bar.time + pane.period * 60);
-    if (!t) t = bar ? bar.time : base.bars[base.bars.length - 1].time;
+    var baseFirst = base.bars[0].time;
+    var baseLastEnd = base.bars[base.bars.length - 1].time + base.period * 60;
+    var recs = pane.book.trades.concat(pane.book.positions);
+    var covered = t > 0;
+    for (var i = 0; covered && i < recs.length; i++) {
+      var rec = recs[i];
+      var bp = rec.basisPeriod != null ? Number(rec.basisPeriod) : pane.period;
+      var et = Number(rec.entryTime);
+      var xt = rec.exitTime != null ? Number(rec.exitTime) : t;
+      if (bp > base.period) {
+        var shift = (bp - base.period) * 60;
+        et += shift;
+        if (rec.exitTime != null) xt += shift;
+      }
+      if (!isFinite(et) || !isFinite(xt) || et < baseFirst || xt > baseLastEnd) covered = false;
+    }
+    if (!covered) {
+      return { bars: pane.bars, time: bar ? bar.time : null, base: false, basePeriod: null };
+    }
     return { bars: base.bars, time: t, base: true, basePeriod: base.period };
   }
 
@@ -4805,7 +4846,8 @@
         if (bounds.maxCut) {
           if (cut < bounds.minCut) cut = bounds.minCut;
           if (cut > bounds.maxCut) cut = bounds.maxCut;
-          applyExplicitCut(cut, { reveal: false });
+          var oldCut = state.replayActive ? state.replayCut : 0;
+          applyExplicitCut(cut, { reveal: oldCut > 0 && cut > oldCut });
         }
         return;
       }

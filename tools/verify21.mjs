@@ -339,6 +339,15 @@ exp = agg(2);
 check('显式模式开仓时间/价格取当前已揭示的 M1 尾根',
   tr.pos && tr.pos.entryTime === B + 60 && tr.pos.entryPrice === exp.close,
   JSON.stringify(tr));
+await page.waitForTimeout(150);
+const posPaint = await page.evaluate(({ id }) => {
+  const p = window.KR.state.panes[0];
+  return {
+    entry: !!(p.book._entries && p.book._entries[id]),
+    btns: !!(p.book._btns && p.book._btns[id])
+  };
+}, { id: tr.pos.id });
+check('partial 桶内刚开的持仓成本线与标签已绘制', posPaint.entry && posPaint.btns, JSON.stringify(posPaint));
 await page.click('#btnNext');
 await page.waitForTimeout(250);
 tr = await page.evaluate(() => {
@@ -527,6 +536,74 @@ const latestOpen = await page.evaluate(async () => {
 check('最新视图开仓: entryTime 使用基础源最后 K 线时间且标记 basisPeriod',
   latestOpen.entryTime === latestOpen.expectTime && latestOpen.basisPeriod === 1 &&
   latestOpen.entryPrice === latestOpen.nativeLastClose, JSON.stringify(latestOpen));
+
+// 15M 图表 + 1M 分辨率 partial 状态切回跟随图表: 不能显示完整 16:00 原生 K 线泄露未来
+await page.evaluate(() => { try { window.KR.state.panes[0].book.restore(null); } catch (e) {} });
+await switchPeriod(15);
+await page.selectOption('#playResolutionSelect', '1');
+await page.waitForFunction(() => window.KR.api.getResolution() === 1, { timeout: 15000 });
+await page.waitForTimeout(200);
+await page.evaluate(({ B }) => window.KR.api.setReplayCut(B + 120), { B });
+await page.waitForTimeout(150);
+await page.selectOption('#playResolutionSelect', 'auto');
+await page.waitForTimeout(300);
+const backAuto = await page.evaluate(() => {
+  const p = window.KR.state.panes[0];
+  const last = p.bars[p.cursor];
+  return { period: p.period, lastTime: last ? last.time : null, lastEnd: last ? last.time + p.period * 60 : null };
+});
+const expectAutoBar = await page.evaluate(({ B }) => {
+  const p = window.KR.state.panes[0];
+  let ans = null;
+  for (const b of p.bars) { if (b.time + p.period * 60 <= B + 120) ans = b.time; else break; }
+  return ans;
+}, { B });
+check('15M 图表 partial 状态切回跟随图表: 停在已完整收完的原生 K 线, 不泄露桶内未来',
+  backAuto.period === 15 && backAuto.lastTime === expectAutoBar &&
+  backAuto.lastEnd <= B + 120, JSON.stringify({ backAuto, expectAutoBar }));
+
+// MACD 增量更新 warm-up 区间与全量一致
+await switchPeriod(1);
+await page.selectOption('#playResolutionSelect', '1');
+await page.waitForFunction(() => window.KR.api.getResolution() === 1, { timeout: 15000 });
+await page.waitForTimeout(200);
+await page.evaluate(() => {
+  const r = document.querySelector('input[name="sub"][value="macd"]');
+  r.checked = true;
+  r.dispatchEvent(new Event('change', { bubbles: true }));
+});
+await page.waitForTimeout(150);
+await page.evaluate(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true })); });
+await page.waitForTimeout(200);
+await page.evaluate(() => {
+  for (let i = 0; i < 40; i++) document.getElementById('btnNext').click();
+});
+await page.waitForTimeout(150);
+const macdParity = await page.evaluate(() => {
+  const p = window.KR.state.panes[0];
+  const vb = window.KR.api.viewBars();
+  const ref = window.Indicators.macd(vb, 12, 26, 9);
+  function cmp(a, b) {
+    let bad = 0, max = 0;
+    for (let i = 0; i < vb.length; i++) {
+      const av = a && a[i] ? a[i].value : null;
+      const bv = b && b[i] ? b[i].value : null;
+      if (av === null && bv === null) continue;
+      if (av === null || bv === null) { bad++; continue; }
+      const d = Math.abs(av - bv); if (d > max) max = d; if (d > 1e-7) bad++;
+    }
+    return { bad, max };
+  }
+  return {
+    len: vb.length,
+    macd: cmp(p.ind.macd && p.ind.macd.macd, ref.macd),
+    signal: cmp(p.ind.macd && p.ind.macd.signal, ref.signal),
+    hist: cmp(p.ind.macd && p.ind.macd.hist, ref.hist)
+  };
+});
+check('MACD 增量更新在 warm-up 区间与全量计算一致',
+  macdParity.len >= 40 && macdParity.macd.bad === 0 && macdParity.signal.bad === 0 &&
+  macdParity.hist.bad === 0, JSON.stringify(macdParity));
 
 // 统计 K 线基准换算: 自动模式 15M 成交(basisPeriod=15)在 M1 基础源上计算时跳过入场桶内行情
 const basisShift = await page.evaluate(() => {

@@ -860,6 +860,7 @@
     var self = this;
     var dg = this.digits;
     var cur = this.getCursor();
+    var curTime = this._displayTime();
     this._layer = layer;
     this._btns = {};
     this._levelHits = {};
@@ -882,9 +883,7 @@
 
       this.trades.forEach(function (t) {
         if (fromT !== null && (t.exitTime < fromT - pad || t.entryTime > toT + pad)) return;
-        var ei = self.idxOfTime(t.entryTime);
-        var xi = self.idxOfTime(t.exitTime);
-        if (ei > cur || xi > cur) return;          // 未来成交不显示
+        if (t.entryTime > curTime || t.exitTime > curTime) return;   // 未来成交不显示
         self._paintTrade(ctx, layer, t, dg);
       });
     }
@@ -959,6 +958,7 @@
   TradeBook.prototype._paintPositions = function (ctx, layer, dg, cur) {
     var self = this;
     var active = this.activePosition();
+    var curTime = this._displayTime();
     var right = layer.w;
     if (this.getPlotWidth) {
       var pw = this.getPlotWidth();
@@ -970,7 +970,7 @@
     for (var i = 0; i < this.positions.length; i++) {
       var p = this.positions[i];
       var pe = this.idxOfTime(p.entryTime);
-      if (pe < 0 || pe > cur) continue;           // 还没到这个持仓的开仓时间
+      if (pe < 0 || p.entryTime > curTime) continue;   // 还没到这个持仓的开仓时间
       var x1 = layer.xOf(p.entryTime);
       var y = layer.yOf(p.entryPrice);
       if (x1 === null || y === null) continue;
@@ -1056,7 +1056,7 @@
     var pos = this._posById(d.id);
     if (!pos) { this._draft = null; return; }
     var pe = this.idxOfTime(pos.entryTime);
-    if (pe < 0 || pe > cur) return;
+    if (pe < 0 || pos.entryTime > this._displayTime()) return;
     var y = layer.yOf(d.price);
     if (y === null) return;
     var color = d.kind === 'tp' ? TP_COLOR : SL_COLOR;
